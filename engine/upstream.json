@@ -1,0 +1,7 @@
+{
+  "repository": "https://github.com/SagerNet/sing-box.git",
+  "commit": "54ed58499d7063136ed52dabf87d179d252425d0",
+  "go": "go1.26.1",
+  "tags": "with_clash_api,with_gvisor",
+  "version": "1.12.12-cloaklink-spike.1"
+}

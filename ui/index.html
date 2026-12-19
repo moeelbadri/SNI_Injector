@@ -1,0 +1,616 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>CloakLink</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="masthead">
+        <a class="brand" href="./" aria-label="CloakLink home"
+          ><span class="brand-mark" aria-hidden="true">↗</span>CloakLink<span
+            class="edition"
+            >WINDOWS / 01</span
+          ></a
+        >
+        <div class="masthead-actions">
+          <span class="protocol">OPENVPN <span>+</span> CLOAK</span>
+          <button id="theme-toggle" class="button secondary theme-toggle" type="button" aria-pressed="false">
+            Dark mode
+          </button>
+        </div>
+      </header>
+      <main>
+        <section class="intro compact">
+          <p class="eyebrow">YOUR SERVER. YOUR CONNECTION.</p>
+          <h1>Connect simply.</h1>
+          <p class="intro-copy">
+            VPN mode protects everything.<br />Proxy mode routes only what you choose.
+          </p>
+        </section>
+        <p id="preview" class="preview" hidden>
+          Preview only — open desktop app to connect
+        </p>
+        <div id="error" class="error" role="alert" hidden></div>
+        <section class="mode-bar" aria-label="Application mode">
+          <div class="mode-switch" role="group" aria-label="Connection mode">
+            <button
+              id="mode-vpn"
+              class="mode-switch-button"
+              type="button"
+              data-app-mode="vpn"
+              aria-pressed="true"
+            >
+              <span class="mode-switch-icon" aria-hidden="true">◈</span>
+              <span class="mode-switch-copy"><strong>VPN mode</strong><small>Everything goes through the VPN.</small></span>
+            </button>
+            <button
+              id="mode-proxy"
+              class="mode-switch-button"
+              type="button"
+              data-app-mode="proxy"
+              aria-pressed="false"
+            >
+              <span class="mode-switch-icon" aria-hidden="true">⇄</span>
+              <span class="mode-switch-copy"><strong>Proxy mode</strong><small>Switch traffic on the fly.</small></span>
+            </button>
+          </div>
+          <p id="mode-description" class="mode-description">
+            All internet traffic uses the tunnel. LAN proxies live here too.
+          </p>
+        </section>
+        <section class="connection-panel" aria-labelledby="connection-title">
+          <div class="connection-top">
+            <p class="eyebrow" id="connection-title">CONNECTION</p>
+            <span id="profile-badge" class="profile-badge">Profile not ready</span>
+          </div>
+          <div class="connection-main">
+            <div class="connection-state">
+              <span id="status-dot" class="status-dot" aria-hidden="true"></span>
+              <h2 id="status-title">Disconnected</h2>
+            </div>
+            <p id="status-message" role="status" aria-live="polite">
+              Prepare a device profile, then connect.
+            </p>
+            <div id="session-stats" class="session-stats" hidden>
+              <div class="session-heading">
+                <span>THIS SESSION</span>
+                <span>Uptime <strong id="uptime">00:00:00</strong></span>
+              </div>
+              <dl class="traffic-stats">
+                <div>
+                  <dt>↓ Download</dt>
+                  <dd id="download-rate">0 B/s</dd>
+                  <dd class="traffic-total">
+                    <span id="download-total">0 B</span> received
+                  </dd>
+                </div>
+                <div>
+                  <dt>↑ Upload</dt>
+                  <dd id="upload-rate">0 B/s</dd>
+                  <dd class="traffic-total">
+                    <span id="upload-total">0 B</span> sent
+                  </dd>
+                </div>
+              </dl>
+              <p class="stats-note">
+                VPN payload only · Totals reset on reconnect
+              </p>
+            </div>
+            <button
+              id="connect"
+              type="button"
+              class="button primary full"
+              disabled
+            >
+              Connect <span aria-hidden="true">↗</span>
+            </button>
+            <p id="connection-hint" class="connection-hint">
+              Your connection is not being tunneled.
+            </p>
+          </div>
+        </section>
+        <div class="dashboard">
+          <details id="server-details" class="panel server-panel" open>
+            <summary class="section-heading server-summary">
+              <span class="step">01</span>
+              <h2 id="server-title">Server profile</h2>
+              <span class="tag">SSH</span>
+            </summary>
+            <p class="section-copy">
+              Use SSH to find your server and prepare this device once.
+            </p>
+            <form id="server-form">
+              <fieldset id="settings-fields">
+                <div class="field">
+                  <label for="host">Host or SSH alias</label
+                  ><input
+                    id="host"
+                    name="host"
+                    value="trafficwar-ch"
+                    required
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </div>
+                <div class="field-row">
+                  <div class="field">
+                    <label for="user">SSH user</label
+                    ><input
+                      id="user"
+                      name="user"
+                      value="root"
+                      required
+                      autocomplete="username"
+                      spellcheck="false"
+                    />
+                  </div>
+                  <div class="field port-field">
+                    <label for="port">Port</label
+                    ><input
+                      id="port"
+                      name="port"
+                      type="number"
+                      min="1"
+                      max="65535"
+                      value="22"
+                      required
+                    />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="container">Container</label
+                  ><input
+                    id="container"
+                    name="container"
+                    value="amnezia-openvpn-cloak"
+                    required
+                    spellcheck="false"
+                  />
+                </div>
+                <div class="field">
+                  <label for="sni">TLS SNI hostname</label>
+                  <input
+                    id="sni"
+                    name="sni"
+                    value="www.instagram.com"
+                    required
+                    maxlength="253"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                  <p class="hint">
+                    Cloak's HTTPS camouflage. This does not change the VPN
+                    endpoint.
+                  </p>
+                </div>
+                <div class="field">
+                  <label for="auth">Authentication</label
+                  ><select id="auth" name="auth">
+                    <option value="key">SSH config / key</option>
+                    <option value="password">SSH password</option>
+                    <option value="private_key">SSH private key (paste)</option>
+                  </select>
+                </div>
+                <div id="password-field" class="field" hidden>
+                  <label for="password">SSH password</label
+                  ><input
+                    id="password"
+                    name="password"
+                    type="password"
+                    autocomplete="off"
+                    aria-describedby="password-note"
+                  />
+                  <p id="password-note" class="hint">
+                    Your server's SSH password, not a VPN password. Saved encrypted for your Windows account.
+                  </p>
+                </div>
+                <div id="private-key-field" class="field" hidden>
+                  <label for="private-key">SSH private key</label>
+                  <textarea id="private-key" name="private-key" rows="6"
+                    autocomplete="off" spellcheck="false" aria-describedby="private-key-note"
+                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"></textarea>
+                  <p id="private-key-note" class="hint">
+                    Paste the complete private key, including BEGIN and END lines.
+                    Saved encrypted for your Windows account. No server password needed.
+                    For Ed25519 keys, use SSH config / key instead.
+                  </p>
+                  <label for="key-passphrase">Key passphrase (optional)</label>
+                  <input id="key-passphrase" type="password" autocomplete="off" />
+                  <p class="hint">Only if your private key is encrypted. Also saved encrypted.</p>
+                </div>
+                <button
+                  id="inspect"
+                  class="button secondary full"
+                  type="submit"
+                >
+                  Inspect server <span aria-hidden="true">↗</span>
+                </button>
+                <p class="hint">Read-only check. Does not change the server.</p>
+                <div class="provision-box">
+                  <label class="check-label" for="consent"
+                    ><input id="consent" type="checkbox" /><span
+                      >Create a device certificate in the server container if
+                      needed. No VPN service restarts.</span
+                    ></label
+                  ><button
+                    id="provision"
+                    class="button secondary full"
+                    type="button"
+                    disabled
+                  >
+                    Fetch device profile <span aria-hidden="true">↓</span>
+                  </button>
+                </div>
+              </fieldset>
+            </form>
+            <dl id="metadata" class="metadata" hidden>
+              <div>
+                <dt>Server IP</dt>
+                <dd id="server-ip"></dd>
+              </div>
+              <div>
+                <dt>Cloak port</dt>
+                <dd id="cloak-port"></dd>
+              </div>
+              <div>
+                <dt>SNI</dt>
+                <dd id="server-sni"></dd>
+              </div>
+              <div>
+                <dt>Container</dt>
+                <dd id="server-container"></dd>
+              </div>
+            </dl>
+          </details>
+          <div id="vpn-mode-panel" class="right-column">
+            <section
+              class="panel routing-panel"
+              aria-labelledby="routing-title"
+            >
+              <div class="section-heading">
+                <span class="step">02</span>
+                <h2 id="routing-title">VPN mode</h2>
+                <span class="tag">ALL TRAFFIC</span>
+              </div>
+              <p class="section-copy">
+                Route traffic through your VPN. LAN proxies are available here
+                as well.
+              </p>
+              <fieldset id="routing-fields">
+                <legend class="sr-only">VPN traffic scope</legend>
+                <div class="mode-grid two">
+                  <label class="mode-card"
+                    ><input
+                      type="radio"
+                      name="mode"
+                      value="system"
+                      checked
+                    /><span class="mode-icon" aria-hidden="true">⊞</span
+                    ><strong>Entire PC</strong
+                    ><span>Every app uses the VPN.</span></label
+                  >
+                  <label class="mode-card"
+                    ><input type="radio" name="mode" value="apps" /><span
+                      class="mode-icon"
+                      aria-hidden="true"
+                      >▦</span
+                    ><strong>Selected apps</strong
+                    ><span>Only the apps you choose.</span></label
+                  >
+                </div>
+                <div id="apps-section" class="apps-section" hidden>
+                  <div class="apps-heading">
+                    <h3>Applications <span id="app-count">0</span></h3>
+                    <button id="add-apps" type="button" class="text-button">
+                      + Add .exe
+                    </button>
+                  </div>
+                  <ul id="app-list" class="app-list"></ul>
+                  <p id="empty-apps" class="hint empty-apps">
+                    Add an executable, or enable LAN proxies to share only with
+                    other devices.
+                  </p>
+                </div>
+                <div class="safety">
+                  <label class="check-label"
+                    ><input type="checkbox" checked disabled /><span
+                      ><strong>Local network stays local</strong
+                      ><small
+                        >LAN bypass is always on. Printers and local devices
+                        stay reachable.</small
+                      ></span
+                    ></label
+                  >
+                  <p>
+                    <span aria-hidden="true">↳</span> IPv6 VPN traffic is
+                    blocked when the server is IPv4-only.
+                  </p>
+                </div>
+              </fieldset>
+            </section>
+            <section class="panel proxy-panel" aria-labelledby="proxy-title">
+              <div class="section-heading">
+                <span class="step">03</span>
+                <h2 id="proxy-title">Share with your LAN</h2>
+                <span class="tag">VPN MODE</span>
+              </div>
+              <p class="section-copy">
+                SOCKS5 and HTTP access for devices on your router. Both use the
+                VPN and are available in VPN mode.
+              </p>
+              <form id="proxy-form">
+                <fieldset id="proxy-fields">
+                  <label class="check-label proxy-toggle" for="proxy-enabled">
+                    <input id="proxy-enabled" type="checkbox" />
+                    <span
+                      ><strong>Enable authenticated proxies</strong
+                      ><small
+                        >Starts with the VPN. Stops on disconnect.</small
+                      ></span
+                    >
+                  </label>
+                  <fieldset id="proxy-options" hidden disabled>
+                    <div class="field">
+                      <label for="proxy-address">Home network adapter</label>
+                      <select id="proxy-address">
+                        <option value="">Automatic — default route</option>
+                      </select>
+                      <p id="proxy-subnet" class="hint">
+                        Only devices on this adapter's subnet are allowed.
+                      </p>
+                      <div class="proxy-adapter-actions">
+                        <button id="refresh-adapters" class="button secondary" type="button">Refresh adapters</button>
+                        <button id="apply-proxy-adapter" class="button secondary" type="button" hidden>Apply adapter</button>
+                      </div>
+                      <p class="hint">Apply while connected without stopping the VPN. Devices must reconnect to the new proxy address. Automatic uses the default route at connect/apply time.</p>
+                    </div>
+                    <div class="field-row proxy-ports">
+                      <div class="field">
+                        <label for="proxy-socks-port">SOCKS5 port</label
+                        ><input
+                          id="proxy-socks-port"
+                          type="number"
+                          min="1"
+                          max="65535"
+                          value="1080"
+                          required
+                        />
+                      </div>
+                      <div class="field">
+                        <label for="proxy-http-port">HTTP port</label
+                        ><input
+                          id="proxy-http-port"
+                          type="number"
+                          min="1"
+                          max="65535"
+                          value="8080"
+                          required
+                        />
+                      </div>
+                    </div>
+                    <div class="field">
+                      <label for="proxy-user">Proxy username</label
+                      ><input
+                        id="proxy-user"
+                        autocomplete="off"
+                        maxlength="255"
+                        spellcheck="false"
+                        required
+                      />
+                    </div>
+                    <div class="field">
+                      <label for="proxy-password">Proxy password</label
+                      ><input
+                        id="proxy-password"
+                        type="password"
+                        autocomplete="new-password"
+                        maxlength="255"
+                        required
+                        aria-describedby="proxy-security"
+                      />
+                    </div>
+                    <p id="proxy-security" class="hint">
+                      Saved with Windows encryption. Proxy authentication itself
+                      is not encrypted on the LAN—use trusted Wi-Fi or Ethernet
+                      only.
+                    </p>
+                    <p class="proxy-warning">
+                      Do not port-forward these ports on your router. TCP only;
+                      no public or wildcard listeners.
+                    </p>
+                  </fieldset>
+                </fieldset>
+              </form>
+              <dl id="proxy-endpoints" class="metadata" hidden>
+                <div>
+                  <dt>SOCKS5</dt>
+                  <dd id="proxy-socks-endpoint"></dd>
+                </div>
+                <div>
+                  <dt>HTTP / HTTPS</dt>
+                  <dd id="proxy-http-endpoint"></dd>
+                </div>
+              </dl>
+            </section>
+          </div>
+          <section id="proxy-mode-panel" class="panel proxy-mode-panel" hidden>
+            <div class="section-heading">
+              <span class="step">02</span>
+              <h2>Proxy mode</h2>
+              <span class="tag">LIVE ROUTING</span>
+            </div>
+            <p class="section-copy">
+              Choose where ordinary traffic goes. Then add rules in the
+              workbench below to switch specific processes, domains, or IPs to
+              the other route while connected.
+            </p>
+            <fieldset class="default-route-fieldset">
+              <legend>Default for unmatched traffic</legend>
+              <div class="mode-grid two">
+                <label class="mode-card">
+                  <input type="radio" name="policy-default" value="direct" checked />
+                  <span class="mode-icon" aria-hidden="true">⇢</span>
+                  <strong>Passthrough</strong>
+                  <span>All requests use this computer's network, not the VPN.</span>
+                </label>
+                <label class="mode-card">
+                  <input type="radio" name="policy-default" value="vpn" />
+                  <span class="mode-icon" aria-hidden="true">◈</span>
+                  <strong>Routed</strong>
+                  <span>All requests go through the VPN.</span>
+                </label>
+              </div>
+            </fieldset>
+            <p class="hint">
+              Add a rule for a domain, process, or IP to route it the opposite
+              way. Rules override this default. Change or add rules live while
+              connected; existing connections keep their route until reopened.
+            </p>
+          </section>
+        </div>
+        <section id="live-pick" class="panel live-pick" aria-labelledby="live-title" hidden>
+          <div class="traffic-heading">
+            <div><p class="eyebrow">PROXY MODE · <span id="live-count">0 PC flows observed</span></p><h2 id="live-title">Switch traffic on the fly.</h2></div>
+            <span class="tag">NEW CONNECTIONS ONLY</span>
+          </div>
+          <p class="section-copy">Pick a process, executable, domain, or IP and choose where it goes. Rules override the Proxy mode default below. Applying does not move existing connections: reconnect the app to open new ones. Local and server safeguards take precedence; this is not a kill switch.</p>
+          <p id="policy-state" class="policy-state" role="status">Loading routing rules…</p>
+          <form id="pick-form">
+            <fieldset id="pick-fields" disabled>
+              <legend class="sr-only">Add a routing rule</legend>
+              <div class="pick-controls">
+                <div class="field"><label for="pick-route">Send matching traffic</label><select id="pick-route"><option value="vpn">Routed (VPN)</option><option value="direct">Passthrough</option></select></div>
+                <div class="field"><label for="pick-kind">Match by</label><select id="pick-kind"><option value="exe">Executable path</option><option value="process">Process instance (PID)</option><option value="ipCidr">IP / CIDR</option><option value="domain">Domain / *.wildcard</option></select></div>
+                <div class="field pick-value"><label for="pick-value">Match value</label><input id="pick-value" placeholder="C:\Apps\app.exe" required maxlength="32768" /></div>
+                <button id="pick-add" type="submit" class="button secondary">Add rule</button>
+                <button id="pick-exe" type="button" class="text-button">Browse .exe</button>
+              </div>
+              <p id="pick-help" class="hint"></p>
+            </fieldset>
+          </form>
+          <div class="pick-columns">
+            <div>
+              <div class="apps-heading"><h3>Running processes</h3><button id="refresh-processes" class="text-button" type="button">↻ Refresh</button></div>
+              <label class="sr-only" for="process-search">Filter process names, paths or PID</label><input id="process-search" type="search" placeholder="Find a process or PID…" />
+              <p id="process-note" class="hint">On-demand snapshot. Inaccessible identities cannot be picked by PID.</p>
+              <ul id="process-list" class="pick-list" aria-label="Running processes"></ul>
+            </div>
+            <div>
+              <div class="apps-heading"><h3>Ordered rules</h3><span class="hint">First match wins</span></div>
+              <p class="hint">New picks go first. Unmatched traffic uses the default selected above. Edits are drafts until you apply or save.</p>
+              <ol id="policy-rules" class="pick-list" aria-label="Ordered routing rules"></ol>
+            </div>
+          </div>
+          <p id="policy-warning" class="policy-warning" role="status" hidden></p>
+          <div class="policy-footer">
+            <p id="policy-result" class="hint" role="status">Changes apply live to new connections. Save rules to restore them in Proxy mode after reconnect.</p>
+            <div class="pick-actions"><button id="policy-discard" class="button secondary" type="button">Discard draft / reload</button><button id="policy-apply" class="button secondary" type="button">Apply live</button><button id="policy-save" class="button primary" type="button">Save rules</button></div>
+          </div>
+        </section>
+        <section class="panel traffic-panel" aria-labelledby="traffic-title">
+          <div class="traffic-heading">
+            <div>
+              <p class="eyebrow">LOCAL TRAFFIC INSIGHTS</p>
+              <h2 id="traffic-title">Where your bandwidth goes.</h2>
+            </div>
+            <button id="clear-history" type="button" class="button secondary">
+              Clear history
+            </button>
+          </div>
+          <div class="traffic-tabs" role="group" aria-label="Traffic view">
+            <button
+              type="button"
+              data-traffic-tab="connections"
+              aria-pressed="true"
+            >
+              Live connections
+            </button>
+            <button
+              type="button"
+              data-traffic-tab="sessions"
+              aria-pressed="false"
+            >
+              Session history
+            </button>
+            <button
+              type="button"
+              data-traffic-tab="domains"
+              aria-pressed="false"
+            >
+              Domain history
+            </button>
+          </div>
+          <div class="traffic-tools">
+            <div class="field">
+              <label for="traffic-search">Filter destinations or apps</label
+              ><input
+                id="traffic-search"
+                type="search"
+                placeholder="Search traffic…"
+              />
+            </div>
+            <div class="field" id="history-session-field" hidden>
+              <label for="history-session">Session</label
+              ><select id="history-session">
+                <option value="all">All retained sessions</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="traffic-sort">Sort · highest first</label
+              ><select id="traffic-sort">
+                <option value="rate">Current speed</option>
+                <option value="total">Total data</option>
+                <option value="download">Downloaded</option>
+                <option value="upload">Uploaded</option>
+              </select>
+            </div>
+          </div>
+          <p id="traffic-error" class="error" role="status" hidden></p>
+          <p id="traffic-summary" class="hint" aria-live="polite">
+            No active VPN connections.
+          </p>
+          <div
+            class="traffic-table-wrap"
+            tabindex="0"
+            role="region"
+            aria-label="Traffic results"
+          >
+            <table class="traffic-table">
+              <caption class="sr-only" id="traffic-caption">
+                Live VPN connections
+              </caption>
+              <thead id="traffic-head"></thead>
+              <tbody id="traffic-body"></tbody>
+            </table>
+          </div>
+          <p id="traffic-empty" class="traffic-empty">
+            Connect to begin collecting traffic insights.
+          </p>
+          <p class="stats-note">
+            Live connections show VPN and Direct; saved usage is VPN-only, including LAN proxies. Connection and domain bytes
+            are sampled about every 2 seconds: short connections and final bytes
+            may be missed. Domains use DNS mappings, can be ambiguous on shared
+            IPs, and may be unknown with cached DNS or app-managed encrypted
+            DNS. Session totals use OpenVPN payload counters and will differ.
+          </p>
+          <p class="stats-note">
+            Saved on this PC with Windows-user encryption · Latest 100 sessions
+            · Up to 1,000 destinations per session, then an “Other” bucket ·
+            Checkpointed every 15 seconds · No URLs or page contents saved.
+            Disconnect to clear history.
+          </p>
+        </section>
+        <footer>
+          <span class="footer-mark" aria-hidden="true">↗</span
+          ><span>Built for a direct connection.</span
+          ><span>SSH → DEVICE PROFILE → PRIVATE TUNNEL</span>
+        </footer>
+      </main>
+    </div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
