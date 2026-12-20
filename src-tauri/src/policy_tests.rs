@@ -495,3 +495,304 @@ fn policy_backend_real_tun() {
     }
     println!("Reconnect replayed saved rules with new session; both legacy presets passed; Direct egress, exact routes, adapters, children, runtime cleanup and protected files verified");
 }
+
+// Explicit opt-in: exercises the real capture-free Proxy mode and reconnect supervisor.
+// Uses a temporary directory with a copy of the saved profile; production settings/history are untouched.
+#[test]
+#[ignore = "Requires elevation, a saved matching profile, Internet and exclusive use of CloakLink adapters"]
+fn proxy_mode_real_tun() {
+    use std::time::{Duration, Instant};
+    let ps = |script: &str| {
+        String::from_utf8(
+            profile::output(
+                profile::command("powershell.exe").args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    script,
+                ]),
+                &[],
+                30,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .trim()
+        .to_owned()
+    };
+    let adapter_count =
+        || ps("@(Get-NetAdapter | Where-Object {$_.Name -like 'CloakLink*'}).Count");
+    let route_adapter_count =
+        || ps("@(Get-NetAdapter | Where-Object {$_.Name -eq 'CloakLink Route'}).Count");
+    let firewall_count = || {
+        ps("@(Get-NetFirewallRule -Group 'CloakLink LAN proxies' -ErrorAction SilentlyContinue).Count")
+    };
+    let process_names = || {
+        ps("@(Get-Process ck-client,openvpn,cloaklink-engine,sing-box -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName) -join ','")
+    };
+    assert_eq!(adapter_count(), "0");
+    assert_eq!(process_names(), "");
+    let real =
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("local.cloaklink.desktop");
+    let protected: Vec<_> = ["settings.dpapi", "profile.dpapi"]
+        .into_iter()
+        .map(|name| {
+            let path = real.join(name);
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        })
+        .collect();
+    let parent = tempfile::tempdir().unwrap();
+    let directory = profile::secure_temp(parent.path()).unwrap();
+    fs::copy(
+        real.join("profile.dpapi"),
+        directory.path().join("profile.dpapi"),
+    )
+    .unwrap();
+    let mut settings = Settings::load(&real).unwrap();
+    settings.proxy.enabled = false;
+    settings.proxy.address.clear();
+    let socks_listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let socks_port = socks_listener.local_addr().unwrap().port();
+    let http_listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    drop((socks_listener, http_listener));
+    assert_ne!(socks_port, http_port);
+    settings.proxy.socks_port = socks_port;
+    settings.proxy.http_port = http_port;
+    settings.proxy.username = "lanuser".into();
+    settings.proxy.password = "lantestpass123".into();
+    settings.policy = None;
+    settings.apps.clear();
+    settings.save(directory.path()).unwrap();
+    let (owner, window) = app(directory.path());
+    let policy = json!({"default":"direct","rules":[
+        {"id":"domain-vpn","route":"vpn","match":{"domain":"one.one.one.one"}},
+        {"id":"ip-vpn","route":"vpn","match":{"ipCidr":"1.1.1.1/32"}}
+    ]});
+    let saved = invoke(
+        &window,
+        "save_policy",
+        json!({"baseRevision":"0","policy":policy}),
+    )
+    .unwrap();
+    assert_eq!(saved["saved"]["revision"], "1");
+    let curl = |args: &[&str]| -> std::result::Result<String, String> {
+        let mut command = profile::command("C:\\Windows\\System32\\curl.exe");
+        command.args(args);
+        let output = profile::output(&mut command, &[], 35).map_err(|e| e.to_string())?;
+        let text = String::from_utf8_lossy(&output);
+        text.lines()
+            .find_map(|line| line.strip_prefix("ip="))
+            .map(|ip| ip.trim().to_string())
+            .ok_or_else(|| format!("no ip= in curl output: {text}"))
+    };
+    let direct_ip = curl(&[
+        "--noproxy",
+        "*",
+        "--silent",
+        "--fail",
+        "--max-time",
+        "20",
+        "https://1.1.1.1/cdn-cgi/trace",
+    ])
+    .unwrap();
+    let connected = invoke(&window, "connect", json!({"mode":"proxy","apps":[]})).unwrap();
+    assert_eq!(connected["phase"], "connected", "{connected}");
+    assert_eq!(connected["mode"], "proxy");
+    assert_eq!(connected["reconnect"]["unlimited"], true);
+    let address = connected["proxy"]["address"].as_str().unwrap().to_string();
+    let socks = connected["proxy"]["socksPort"].as_u64().unwrap();
+    let http = connected["proxy"]["httpPort"].as_u64().unwrap();
+    let user = settings.proxy.username.clone();
+    let password = settings.proxy.password.clone();
+    let session = connected["policy"]["session"].as_str().unwrap().to_string();
+    assert_eq!(
+        route_adapter_count(),
+        "0",
+        "Proxy mode must not create the capture adapter"
+    );
+    assert_eq!(
+        adapter_count(),
+        "1",
+        "only the OpenVPN Wintun adapter may exist"
+    );
+    let names = process_names();
+    assert!(
+        !names.contains("sing-box"),
+        "Proxy mode must use cloaklink-engine, not the separate proxy process: {names}"
+    );
+    assert_eq!(
+        names.split(',').count(),
+        3,
+        "expected cloak, OpenVPN and engine children: {names}"
+    );
+    assert!(
+        !Settings::load(directory.path()).unwrap().proxy.enabled,
+        "Proxy mode must not flip the saved VPN-mode toggle"
+    );
+    // The PC itself must not be captured while Proxy mode is active.
+    assert_eq!(
+        curl(&[
+            "--noproxy",
+            "*",
+            "--silent",
+            "--fail",
+            "--max-time",
+            "20",
+            "https://1.1.1.1/cdn-cgi/trace",
+        ])
+        .unwrap(),
+        direct_ip
+    );
+    let socks_proxy = format!("socks5h://{user}:{password}@{address}:{socks}");
+    let http_proxy = format!("http://{user}:{password}@{address}:{http}");
+    let trace = |proxy: &str, url: &str| {
+        curl(&[
+            "--noproxy",
+            "",
+            "--silent",
+            "--fail",
+            "--max-time",
+            "30",
+            "--proxy",
+            proxy,
+            url,
+        ])
+    };
+    // Authentication is required on both listeners.
+    assert!(curl(&[
+        "--silent",
+        "--max-time",
+        "10",
+        "--proxy",
+        &format!("http://{address}:{http}"),
+        "https://1.1.1.1/cdn-cgi/trace",
+    ])
+    .is_err());
+    assert!(curl(&[
+        "--silent",
+        "--max-time",
+        "10",
+        "--proxy",
+        &format!("socks5h://{address}:{socks}"),
+        "https://1.1.1.1/cdn-cgi/trace",
+    ])
+    .is_err());
+    // Default Passthrough: both protocols exit through the physical IP, not the VPN.
+    // 1.0.0.1 is deliberately unmatched by the saved 1.1.1.1/32 rule.
+    assert_eq!(
+        trace(&socks_proxy, "https://1.0.0.1/cdn-cgi/trace").unwrap(),
+        direct_ip
+    );
+    assert_eq!(
+        trace(&http_proxy, "https://1.0.0.1/cdn-cgi/trace").unwrap(),
+        direct_ip
+    );
+
+    // Live default Routed sends new proxy connections through the VPN.
+    let applied = invoke(
+        &window,
+        "apply_policy",
+        json!({"session":session,"baseRevision":"1","policy":{"default":"vpn","rules":[]}}),
+    )
+    .unwrap();
+    assert_eq!(applied["active"]["revision"], "2");
+    let vpn_ip = trace(&socks_proxy, "https://1.1.1.1/cdn-cgi/trace").unwrap();
+    assert_ne!(vpn_ip, direct_ip, "Routed proxy egress must use the VPN");
+    assert_eq!(
+        trace(&http_proxy, "https://1.1.1.1/cdn-cgi/trace").unwrap(),
+        vpn_ip
+    );
+    assert_eq!(
+        trace(&socks_proxy, "https://1.0.0.1/cdn-cgi/trace").unwrap(),
+        vpn_ip
+    );
+
+    // Live domain/IP rules override the Direct default for new connections.
+    let applied = invoke(
+        &window,
+        "apply_policy",
+        json!({"session":session,"baseRevision":"2","policy":policy}),
+    )
+    .unwrap();
+    assert_eq!(applied["active"]["revision"], "3");
+    assert_eq!(
+        trace(&socks_proxy, "https://one.one.one.one/cdn-cgi/trace").unwrap(),
+        vpn_ip,
+        "domain rule must route one.one.one.one through the VPN"
+    );
+    assert_eq!(
+        trace(&socks_proxy, "https://1.1.1.1/cdn-cgi/trace").unwrap(),
+        vpn_ip,
+        "IP rule must route 1.1.1.1 through the VPN"
+    );
+    assert_eq!(
+        trace(&http_proxy, "https://1.1.1.1/cdn-cgi/trace").unwrap(),
+        vpn_ip
+    );
+    assert_eq!(
+        trace(&socks_proxy, "https://1.0.0.1/cdn-cgi/trace").unwrap(),
+        direct_ip,
+        "unmatched proxy connections must use the physical network"
+    );
+
+    let kill_engine = || {
+        ps("Get-Process cloaklink-engine -ErrorAction SilentlyContinue | Stop-Process -Force");
+    };
+    let wait_phase = |phase: &str, timeout: Duration| -> Value {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let status = invoke(&window, "status", json!({})).unwrap();
+            if status["phase"] == phase {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                panic!("timed out waiting for phase {phase}; last status: {status}");
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    // Killing the tunnel component triggers reconnecting; the supervisor reconnects
+    // with a new session and replays the saved rules.
+    kill_engine();
+    let reconnecting = wait_phase("reconnecting", Duration::from_secs(15));
+    assert_eq!(reconnecting["mode"], "proxy");
+    assert_eq!(reconnecting["reconnect"]["unlimited"], true);
+    assert!(reconnecting["reconnect"]["attempt"].as_u64().unwrap() >= 1);
+    let restored = wait_phase("connected", Duration::from_secs(90));
+    assert_eq!(restored["mode"], "proxy");
+    assert_ne!(restored["policy"]["session"], session);
+    assert_eq!(route_adapter_count(), "0");
+    assert_eq!(adapter_count(), "1");
+    assert_eq!(
+        trace(&socks_proxy, "https://1.1.1.1/cdn-cgi/trace").unwrap(),
+        vpn_ip
+    );
+    assert_eq!(
+        trace(&socks_proxy, "https://1.0.0.1/cdn-cgi/trace").unwrap(),
+        direct_ip
+    );
+
+    // Stop during a reconnect attempt cancels it and cleans up completely.
+    kill_engine();
+    let reconnecting = wait_phase("reconnecting", Duration::from_secs(15));
+    assert_eq!(reconnecting["phase"], "reconnecting");
+    let stopped = invoke(&window, "disconnect", json!({})).unwrap();
+    assert_eq!(stopped["phase"], "disconnected", "{stopped}");
+    assert_eq!(process_names(), "");
+    assert_eq!(adapter_count(), "0");
+    assert_eq!(firewall_count(), "0");
+    assert!(!fs::read_dir(directory.path()).unwrap().any(|entry| entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("session-")));
+    assert!(!Settings::load(directory.path()).unwrap().proxy.enabled);
+    drop(window);
+    drop(owner);
+    for (path, bytes) in protected {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    println!("PASS: Proxy mode real listeners, no capture adapter, PC stays direct, auth, Passthrough/Routed/domain/IP live rules, saved-policy reconnect replay, Stop during retry, complete cleanup");
+}

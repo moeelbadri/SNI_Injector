@@ -434,9 +434,11 @@ pub fn tool(name: &str) -> Result<PathBuf> {
         root.join("tools").join(name),
     ];
     match name {
-        "cloaklink-engine.exe" => {
-            candidates.push(root.join("tools/cloaklink-engine-spike/cloaklink-engine.exe"))
-        }
+        "cloaklink-engine.exe" => candidates.push(
+            root.join("tools")
+                .join("cloaklink-engine-spike")
+                .join("cloaklink-engine.exe"),
+        ),
         "openvpn.exe" => candidates.push(program.join("OpenVPN/bin/openvpn.exe")),
         "openssl.exe" => candidates.push(program.join("Git/usr/bin/openssl.exe")),
         "ck-client.exe" => candidates.push(root.join("ck-client-windows-amd64-v2.12.0.exe")),
