@@ -71,14 +71,32 @@ def route(port, host="198.18.0.71"):
         return exchange(s)
 
 
-def birth():
+def birth_of(pid=None):
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
     kernel.GetProcessTimes.restype = wintypes.BOOL
-    values = [wintypes.FILETIME() for _ in range(4)]
-    if not kernel.GetProcessTimes(wintypes.HANDLE(-1), *[ctypes.byref(v) for v in values]):
-        raise ctypes.WinError(ctypes.get_last_error())
-    return str(values[0].dwHighDateTime << 32 | values[0].dwLowDateTime)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    if pid is None:
+        handle = wintypes.HANDLE(-1)
+    else:
+        handle = kernel.OpenProcess(0x1000, False, pid)
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        values = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *[ctypes.byref(v) for v in values]):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return str(values[0].dwHighDateTime << 32 | values[0].dwLowDateTime)
+    finally:
+        if pid is not None:
+            kernel.CloseHandle(handle)
+
+
+def birth():
+    return birth_of()
 
 
 def client(port):
@@ -187,7 +205,7 @@ def run(engine):
                 servers.append(server)
             config = {
                 "log": {"level": "warn"},
-                "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": socks}],
+                "inbounds": [{"type": "socks", "tag": "lan-socks", "listen": "127.0.0.1", "listen_port": socks}],
                 "outbounds": [{"type": "http", "tag": label, "server": "127.0.0.1", "server_port": server.server_address[1]} for label, server in zip(("direct", "vpn"), servers)],
                 "route": {
                     "rule_set": [{"type": "cloaklink", "tag": "cloaklink-live"}],
@@ -199,6 +217,45 @@ def run(engine):
                 },
                 "experimental": {"clash_api": {"external_controller": f"127.0.0.1:{api_port}", "secret": secret}},
             }
+            # Verify the capture-free Proxy mode config shape also parses with this engine.
+            proxy_config = {
+                "log": {"level": "warn"},
+                "dns": {
+                    "servers": [
+                        {"type": "udp", "tag": "remote", "server": "1.1.1.1", "detour": "vpn"},
+                        {"type": "udp", "tag": "local", "server": "192.0.2.53", "detour": "direct"},
+                    ],
+                    "rules": [{"domain_suffix": ["local", "lan", "home.arpa"], "server": "local"}],
+                    "final": "remote",
+                    "strategy": "ipv4_only",
+                    "reverse_mapping": True,
+                },
+                "inbounds": [
+                    {"type": "socks", "tag": "lan-socks", "listen": "192.0.2.10", "listen_port": 1080, "users": [{"username": "u", "password": "p"}]},
+                    {"type": "http", "tag": "lan-http", "listen": "192.0.2.10", "listen_port": 8080, "users": [{"username": "u", "password": "p"}]},
+                ],
+                "outbounds": [
+                    {"type": "direct", "tag": "direct", "bind_interface": "Ethernet", "domain_resolver": "local"},
+                    {"type": "direct", "tag": "vpn", "bind_interface": "CloakLink VPN", "domain_resolver": "remote"},
+                ],
+                "route": {
+                    "rule_set": [{"type": "cloaklink", "tag": "cloaklink-live"}],
+                    "rules": [
+                        {"ip_version": 6, "action": "reject"},
+                        {"network": "udp", "action": "reject"},
+                        {"source_ip_cidr": ["192.168.1.0/24"], "invert": True, "action": "reject"},
+                        {"action": "sniff", "timeout": "300ms"},
+                        {"rule_set": ["cloaklink-live"], "ip_version": 6, "action": "reject"},
+                        {"rule_set": ["cloaklink-live"], "action": "route", "outbound": "vpn"},
+                    ],
+                    "final": "direct",
+                },
+                "experimental": {"clash_api": {"external_controller": f"127.0.0.1:{api_port}", "secret": secret}},
+            }
+            proxy_config_path = Path(directory) / "proxy-config.json"
+            proxy_config_path.write_text(json.dumps(proxy_config), encoding="utf-8")
+            checked = subprocess.run([str(engine), "check", "-c", str(proxy_config_path)], capture_output=True, text=True)
+            assert checked.returncode == 0, checked.stderr
             config_path = Path(directory) / "config.json"
             config_path.write_text(json.dumps(config), encoding="utf-8")
             log_path = Path(directory) / "engine.log"
@@ -220,7 +277,9 @@ def run(engine):
                     assert api(auth=None)[0] == api(auth="incorrect")[0] == 401
                     assert api(headers={"Origin": "https://example.com"})[0] == 403
                     assert api(path="/cloaklink/policy?token=" + secret, auth=None, headers={"Upgrade": "websocket"})[0] == 401
-                    update()
+                    # The proxy engine's own process can never be attributed to a proxy client.
+                    update([rule("engine-self-process", "vpn", process={"pid": process.pid, "birth": birth_of(process.pid)})])
+                    assert route(socks) == "direct"
                     one, a = spawn()
                     two, b = spawn()
                     assert a["exe"] == b["exe"] and a["pid"] != b["pid"]

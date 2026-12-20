@@ -4,12 +4,23 @@ mod processes;
 mod profile;
 mod proxy;
 mod routing;
+mod supervisor;
 mod telemetry;
 mod tunnel;
 
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf, sync::Mutex};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, TryLockError,
+    },
+    thread::JoinHandle,
+    time::Duration,
+};
 use tauri::Manager;
+use tunnel::StartError;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -101,11 +112,53 @@ impl Settings {
     }
 }
 
+struct Supervisor {
+    stop: Arc<AtomicBool>,
+    attempt: Arc<AtomicU64>,
+    request: supervisor::Request,
+    handle: Option<JoinHandle<()>>,
+}
+
 struct AppState {
     directory: PathBuf,
-    operation: Mutex<()>,
-    tunnel: Mutex<Option<tunnel::Tunnel>>,
-    last_error: Mutex<Option<String>>,
+    operation: Arc<Mutex<()>>,
+    tunnel: Arc<Mutex<Option<tunnel::Tunnel>>>,
+    last_error: Arc<Mutex<Option<String>>>,
+    supervisor: Arc<Mutex<Option<Supervisor>>>,
+}
+
+#[derive(Clone)]
+struct RuntimeState {
+    directory: PathBuf,
+    operation: Arc<Mutex<()>>,
+    tunnel: Arc<Mutex<Option<tunnel::Tunnel>>>,
+    last_error: Arc<Mutex<Option<String>>>,
+}
+
+impl AppState {
+    fn runtime(&self) -> RuntimeState {
+        RuntimeState {
+            directory: self.directory.clone(),
+            operation: self.operation.clone(),
+            tunnel: self.tunnel.clone(),
+            last_error: self.last_error.clone(),
+        }
+    }
+
+    fn session_active(&self) -> Result<bool> {
+        let has_tunnel = self.tunnel.lock().map_err(|e| e.to_string())?.is_some();
+        if has_tunnel {
+            return Ok(true);
+        }
+        Ok(self.supervisor.lock().map_err(|e| e.to_string())?.is_some())
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReconnectStatus {
+    attempt: u64,
+    unlimited: bool,
 }
 
 #[derive(Serialize)]
@@ -119,6 +172,7 @@ struct Status {
     traffic: Option<tunnel::TrafficStats>,
     proxy: Option<proxy::Endpoints>,
     policy: Option<tunnel::ActivePolicy>,
+    reconnect: Option<ReconnectStatus>,
 }
 
 #[derive(Serialize)]
@@ -129,12 +183,205 @@ struct PolicyView {
     save_error: Option<String>,
 }
 
+impl RuntimeState {
+    fn probe_tunnel(&self) -> supervisor::Probe {
+        let failed = {
+            let mut active = match self.tunnel.lock() {
+                Ok(active) => active,
+                Err(error) => {
+                    return supervisor::Probe::Failed(format!("Tunnel state lock failed: {error}"))
+                }
+            };
+            match active.as_mut() {
+                None => return supervisor::Probe::Missing,
+                Some(tunnel) => match tunnel.check() {
+                    Ok(()) => return supervisor::Probe::Healthy,
+                    Err(error) => (error, active.take()),
+                },
+            }
+        };
+        let (error, tunnel) = failed;
+        if let Some(mut tunnel) = tunnel {
+            if let Some(monitor) = tunnel.monitor.as_mut() {
+                let _ = monitor.finish("error");
+            }
+            drop(tunnel);
+        }
+        supervisor::Probe::Failed(error)
+    }
+
+    fn take_session(&self) -> Option<tunnel::Tunnel> {
+        self.tunnel.lock().ok().and_then(|mut active| active.take())
+    }
+
+    fn finish_error(&self, session: &mut tunnel::Tunnel) {
+        if let Some(monitor) = session.monitor.as_mut() {
+            let _ = monitor.finish("error");
+        }
+    }
+
+    fn store_session(&self, session: tunnel::Tunnel) {
+        if let Ok(mut active) = self.tunnel.lock() {
+            *active = Some(session);
+        }
+    }
+
+    fn set_error(&self, message: String) {
+        if let Ok(mut error) = self.last_error.lock() {
+            *error = Some(message);
+        }
+    }
+
+    fn clear_error(&self) {
+        if let Ok(mut error) = self.last_error.lock() {
+            *error = None;
+        }
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|error| error.clone())
+    }
+}
+
+impl supervisor::Host for RuntimeState {
+    type Session = tunnel::Tunnel;
+
+    fn probe(&self) -> supervisor::Probe {
+        self.probe_tunnel()
+    }
+
+    fn take_session(&self) -> Option<Self::Session> {
+        RuntimeState::take_session(self)
+    }
+
+    fn finish_error(&self, session: &mut Self::Session) {
+        RuntimeState::finish_error(self, session);
+    }
+
+    fn store_session(&self, session: Self::Session) {
+        RuntimeState::store_session(self, session);
+    }
+
+    fn connect(
+        &self,
+        request: &supervisor::Request,
+        stop: &AtomicBool,
+    ) -> std::result::Result<Self::Session, supervisor::ConnectError> {
+        let _operation = loop {
+            if stop.load(Ordering::SeqCst) {
+                return Err(supervisor::ConnectError::Cancelled);
+            }
+            match self.operation.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(error)) => {
+                    return Err(supervisor::ConnectError::Failed(error.to_string()))
+                }
+                Err(TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        };
+        if stop.load(Ordering::SeqCst) {
+            return Err(supervisor::ConnectError::Cancelled);
+        }
+        let (profile, mode, policy, proxy_settings) =
+            match load_connection_plan(&self.directory, request) {
+                Ok(plan) => plan,
+                Err(error) => return Err(supervisor::ConnectError::Failed(error)),
+            };
+        if stop.load(Ordering::SeqCst) {
+            return Err(supervisor::ConnectError::Cancelled);
+        }
+        match tunnel::Tunnel::start(
+            &profile,
+            &mode,
+            &request.apps,
+            &proxy_settings,
+            &policy,
+            &self.directory,
+            stop,
+        ) {
+            Ok(tunnel) => Ok(tunnel),
+            Err(StartError::Cancelled) => Err(supervisor::ConnectError::Cancelled),
+            Err(error) => Err(supervisor::ConnectError::Failed(error.message())),
+        }
+    }
+
+    fn set_error(&self, message: String) {
+        RuntimeState::set_error(self, message);
+    }
+
+    fn clear_error(&self) {
+        RuntimeState::clear_error(self);
+    }
+
+    fn last_error(&self) -> Option<String> {
+        RuntimeState::last_error(self)
+    }
+}
+
+fn load_connection_plan(
+    directory: &std::path::Path,
+    request: &supervisor::Request,
+) -> Result<(
+    profile::Profile,
+    String,
+    routing::Policy,
+    proxy::ProxySettings,
+)> {
+    let profile = profile::load(directory)?;
+    if !profile_matches_settings(&profile, directory) {
+        return Err("Fetch a profile for the currently selected SSH server first.".into());
+    }
+    let settings = Settings::load(directory)?;
+    let (mode, policy) = connection_plan(&settings, &request.mode, &request.apps)?;
+    Ok((profile, mode, policy, settings.proxy))
+}
+
+fn start_supervisor(state: &AppState, request: supervisor::Request) -> Result<()> {
+    let mut slot = state.supervisor.lock().map_err(|e| e.to_string())?;
+    if slot.is_some() {
+        return Err("Reconnect support is already active.".into());
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let attempt = Arc::new(AtomicU64::new(0));
+    let runtime = state.runtime();
+    let thread_stop = stop.clone();
+    let thread_attempt = attempt.clone();
+    let thread_request = request.clone();
+    let handle = std::thread::Builder::new()
+        .name("cloaklink-reconnect".into())
+        .spawn(move || {
+            supervisor::run(
+                runtime,
+                thread_request,
+                thread_stop,
+                thread_attempt,
+                supervisor::Timing::default(),
+            );
+        })
+        .map_err(|e| e.to_string())?;
+    *slot = Some(Supervisor {
+        stop,
+        attempt,
+        request,
+        handle: Some(handle),
+    });
+    Ok(())
+}
+
+fn supervisor_status(state: &AppState) -> Result<Option<(supervisor::Request, u64)>> {
+    let slot = state.supervisor.lock().map_err(|e| e.to_string())?;
+    Ok(slot.as_ref().map(|supervisor| {
+        (
+            supervisor.request.clone(),
+            supervisor.attempt.load(Ordering::SeqCst),
+        )
+    }))
+}
+
 #[tauri::command]
 fn get_policy(state: tauri::State<AppState>) -> Result<PolicyView> {
-    let _operation = state
-        .operation
-        .try_lock()
-        .map_err(|_| "Another operation is running.")?;
     get_status(&state)?;
     let saved = Settings::load(&state.directory)?.saved_policy()?;
     let active = state
@@ -160,9 +407,9 @@ fn save_policy(
         .operation
         .try_lock()
         .map_err(|_| "Another operation is running.")?;
-    if state.tunnel.lock().map_err(|e| e.to_string())?.is_some() {
+    if state.session_active()? {
         return Err(
-            "Use apply_policy while connected so saving follows engine acknowledgement.".into(),
+            "Disconnect or stop reconnecting before changing saved rules; use apply_policy while connected.".into(),
         );
     }
     let mut settings = Settings::load(&state.directory)?;
@@ -241,6 +488,19 @@ async fn change_proxy_interface(address: String, app: tauri::AppHandle) -> Resul
             .operation
             .try_lock()
             .map_err(|_| "Another operation is running.")?;
+        let proxy_mode_session = {
+            let active = state.tunnel.lock().map_err(|e| e.to_string())?;
+            match active.as_ref() {
+                Some(tunnel) if tunnel.mode == "proxy" => true,
+                Some(_) => false,
+                None => {
+                    supervisor_status(&state)?.is_some_and(|(request, _)| request.mode == "proxy")
+                }
+            }
+        };
+        if proxy_mode_session {
+            return Err("Disconnect before changing proxy settings in Proxy mode.".into());
+        }
         let mut settings = Settings::load(&state.directory)?;
         settings.proxy.address = address;
         let mut active = state.tunnel.lock().map_err(|e| e.to_string())?;
@@ -266,7 +526,7 @@ fn save_settings(mut settings: Settings, state: tauri::State<AppState>) -> Resul
         .operation
         .try_lock()
         .map_err(|_| "Another operation is running.")?;
-    if state.tunnel.lock().map_err(|e| e.to_string())?.is_some() {
+    if state.session_active()? {
         return Err("Disconnect before changing server or proxy settings.".into());
     }
     // Older form payloads must not erase independently managed routing selections.
@@ -282,7 +542,7 @@ fn save_apps(apps: Vec<String>, state: tauri::State<AppState>) -> Result<()> {
         .operation
         .try_lock()
         .map_err(|_| "Another operation is running.")?;
-    if state.tunnel.lock().map_err(|e| e.to_string())?.is_some() {
+    if state.session_active()? {
         return Err("Disconnect before changing selected applications.".into());
     }
     let mut settings = Settings::load(&state.directory)?;
@@ -319,7 +579,7 @@ async fn provision(
             .operation
             .try_lock()
             .map_err(|_| "Another operation is running.")?;
-        if state.tunnel.lock().map_err(|e| e.to_string())?.is_some() {
+        if state.session_active()? {
             return Err("Disconnect before fetching a profile.".into());
         }
         profile::provision(&settings, &state.directory)
@@ -335,7 +595,8 @@ fn connection_plan(
 ) -> Result<(String, routing::Policy)> {
     match mode {
         "vpn" => Ok(("system".into(), routing::Policy::preset("system", apps)?)),
-        "proxy" | "policy" => Ok(("policy".into(), settings.saved_policy()?.policy)),
+        "proxy" => Ok(("proxy".into(), settings.saved_policy()?.policy)),
+        "policy" => Ok(("policy".into(), settings.saved_policy()?.policy)),
         "apps" | "system" => Ok((mode.into(), routing::Policy::preset(mode, apps)?)),
         _ => Err("Unknown routing mode.".into()),
     }
@@ -353,28 +614,82 @@ async fn connect<R: tauri::Runtime>(
             .operation
             .try_lock()
             .map_err(|_| "Another operation is running.")?;
-        if state.tunnel.lock().map_err(|e| e.to_string())?.is_some() {
-            return Err("Already connected. Disconnect before changing routing.".into());
+        if state.session_active()? {
+            return Err(
+                "Already connected or reconnecting. Stop or disconnect before changing routing."
+                    .into(),
+            );
         }
         *state.last_error.lock().map_err(|e| e.to_string())? = None;
-        let profile = profile::load(&state.directory)?;
-        if !profile_matches_settings(&profile, &state.directory) {
-            return Err("Fetch a profile for the currently selected SSH server first.".into());
-        }
-        let settings = Settings::load(&state.directory)?;
-        let (mode, policy) = connection_plan(&settings, &mode, &apps)?;
-        match tunnel::Tunnel::start(
-            &profile,
-            &mode,
-            &apps,
-            &settings.proxy,
-            &policy,
-            &state.directory,
-        ) {
-            Ok(tunnel) => *state.tunnel.lock().map_err(|e| e.to_string())? = Some(tunnel),
+        let profile = match profile::load(&state.directory) {
+            Ok(profile) => profile,
             Err(error) => {
                 *state.last_error.lock().map_err(|e| e.to_string())? = Some(error.clone());
                 return Err(error);
+            }
+        };
+        if !profile_matches_settings(&profile, &state.directory) {
+            let error = "Fetch a profile for the currently selected SSH server first.".to_string();
+            *state.last_error.lock().map_err(|e| e.to_string())? = Some(error.clone());
+            return Err(error);
+        }
+        let settings = match Settings::load(&state.directory) {
+            Ok(settings) => settings,
+            Err(error) => {
+                *state.last_error.lock().map_err(|e| e.to_string())? = Some(error.clone());
+                return Err(error);
+            }
+        };
+        let (canonical_mode, policy) = match connection_plan(&settings, &mode, &apps) {
+            Ok(plan) => plan,
+            Err(error) => {
+                *state.last_error.lock().map_err(|e| e.to_string())? = Some(error.clone());
+                return Err(error);
+            }
+        };
+        let request = supervisor::Request {
+            mode: canonical_mode.clone(),
+            apps: if matches!(canonical_mode.as_str(), "proxy" | "policy") {
+                vec![]
+            } else {
+                apps
+            },
+        };
+        let stop = AtomicBool::new(false);
+        match tunnel::Tunnel::start(
+            &profile,
+            &canonical_mode,
+            &request.apps,
+            &settings.proxy,
+            &policy,
+            &state.directory,
+            &stop,
+        ) {
+            Ok(tunnel) => {
+                *state.tunnel.lock().map_err(|e| e.to_string())? = Some(tunnel);
+                if let Err(error) = start_supervisor(&state, request) {
+                    let runtime = state.runtime();
+                    if let Some(mut tunnel) = runtime.take_session() {
+                        runtime.finish_error(&mut tunnel);
+                        drop(tunnel);
+                    }
+                    *state.last_error.lock().map_err(|e| e.to_string())? = Some(error.clone());
+                    return Err(error);
+                }
+                *state.last_error.lock().map_err(|e| e.to_string())? = None;
+            }
+            Err(StartError::Config(error)) => {
+                *state.last_error.lock().map_err(|e| e.to_string())? = Some(error.clone());
+                return Err(error);
+            }
+            Err(StartError::Retryable(error)) => {
+                *state.last_error.lock().map_err(|e| e.to_string())? = Some(format!(
+                    "Connection failed: {error}. Reconnecting (attempt 1)…"
+                ));
+                start_supervisor(&state, request)?;
+            }
+            Err(StartError::Cancelled) => {
+                return Err("Connection attempt was cancelled.".into());
             }
         }
         get_status(&state)
@@ -387,26 +702,46 @@ async fn connect<R: tauri::Runtime>(
 async fn disconnect<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<Status> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        // Stop first without blocking on setup: a reconnect attempt may currently hold `operation`.
+        let handle = {
+            let mut slot = state.supervisor.lock().map_err(|e| e.to_string())?;
+            if let Some(supervisor) = slot.as_mut() {
+                supervisor.stop.store(true, Ordering::SeqCst);
+                supervisor.handle.take()
+            } else {
+                None
+            }
+        };
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
         let _operation = state
             .operation
             .try_lock()
             .map_err(|_| "Connection setup is still running. Wait for it to finish or time out.")?;
-        let mut active = state.tunnel.lock().map_err(|e| e.to_string())?;
-        let saved = if let Some(tunnel) = active.as_mut() {
+        {
+            let mut slot = state.supervisor.lock().map_err(|e| e.to_string())?;
+            slot.take();
+        }
+        let tunnel_to_drop = {
+            let mut active = state.tunnel.lock().map_err(|e| e.to_string())?;
+            active.take()
+        };
+        let saved = if let Some(mut tunnel) = tunnel_to_drop {
             let outcome = if tunnel.check().is_ok() {
                 "completed"
             } else {
                 "error"
             };
-            tunnel
+            let saved = tunnel
                 .monitor
                 .as_mut()
-                .map_or(Ok(()), |monitor| monitor.finish(outcome))
+                .map_or(Ok(()), |monitor| monitor.finish(outcome));
+            drop(tunnel);
+            saved
         } else {
             Ok(())
         };
-        active.take();
-        drop(active);
         saved.map_err(|e| format!("Disconnected, but history could not be saved: {e}"))?;
         *state.last_error.lock().map_err(|e| e.to_string())? = None;
         get_status(&state)
@@ -427,49 +762,82 @@ fn profile_matches_settings(profile: &profile::Profile, directory: &std::path::P
 }
 
 fn get_status(state: &AppState) -> Result<Status> {
-    let mut active = state.tunnel.lock().map_err(|e| e.to_string())?;
-    if let Some(tunnel) = active.as_mut() {
-        if let Err(error) = tunnel.check() {
-            let saved = tunnel
-                .monitor
-                .as_mut()
-                .map_or(Ok(()), |monitor| monitor.finish("error"));
-            active.take();
-            *state.last_error.lock().map_err(|e| e.to_string())? = Some(match saved {
-                Ok(()) => error,
-                Err(save_error) => format!("{error} History could not be saved: {save_error}"),
+    let runtime = state.runtime();
+    let probe = runtime.probe_tunnel();
+    let profile_ready = profile::load(&state.directory)
+        .is_ok_and(|p| profile_matches_settings(&p, &state.directory));
+    if matches!(probe, supervisor::Probe::Healthy) {
+        let active = state.tunnel.lock().map_err(|e| e.to_string())?;
+        if let Some(tunnel) = active.as_ref() {
+            let policy = tunnel.policy();
+            let message = if !policy.confirmed {
+                "VPN is connected, but live policy state is unknown. Reconnect before editing rules."
+                    .to_string()
+            } else if let Some(error) = tunnel.proxy_error.clone() {
+                error
+            } else if tunnel.mode == "proxy" {
+                "Proxy mode is active. LAN proxy connections follow your rules; changes apply to new connections."
+                    .to_string()
+            } else if tunnel.mode == "policy" {
+                "Proxy mode is active. Matching traffic follows your rules; changes apply to new connections."
+                    .to_string()
+            } else if tunnel.mode == "apps" {
+                "VPN mode is active. Selected applications use the tunnel; local network stays local."
+                    .to_string()
+            } else {
+                "VPN mode is active. All internet traffic uses the tunnel; local network stays local."
+                    .to_string()
+            };
+            let reconnect = supervisor_status(state)?.map(|(_, attempt)| ReconnectStatus {
+                attempt,
+                unlimited: true,
+            });
+            return Ok(Status {
+                phase: "connected".into(),
+                message,
+                profile_ready,
+                mode: tunnel.mode.clone(),
+                apps: tunnel.apps.clone(),
+                traffic: Some(tunnel.traffic()),
+                proxy: tunnel.proxy.clone(),
+                policy: Some(policy),
+                reconnect,
             });
         }
     }
-    let profile_ready = profile::load(&state.directory)
-        .is_ok_and(|p| profile_matches_settings(&p, &state.directory));
-    if let Some(tunnel) = active.as_ref() {
-        let policy = tunnel.policy();
-        let message = if !policy.confirmed {
-            "VPN is connected, but live policy state is unknown. Reconnect before editing rules."
-                .to_string()
-        } else if let Some(error) = tunnel.proxy_error.clone() {
-            error
-        } else if tunnel.mode == "policy" {
-            "Proxy mode is active. Matching traffic follows your rules; changes apply to new connections."
-                .to_string()
-        } else if tunnel.mode == "apps" {
-            "VPN mode is active. Selected applications use the tunnel; local network stays local."
-                .to_string()
-        } else {
-            "VPN mode is active. All internet traffic uses the tunnel; local network stays local."
-                .to_string()
-        };
+    let supervisor_info = supervisor_status(state)?;
+    if let Some((request, attempt)) = supervisor_info {
+        if let supervisor::Probe::Failed(error) = &probe {
+            let mut last_error = state.last_error.lock().map_err(|e| e.to_string())?;
+            if last_error.as_deref().is_none_or(|text| {
+                !text.contains("Reconnecting") && !text.starts_with("Connection lost")
+            }) {
+                *last_error = Some(format!("Connection lost: {error}"));
+            }
+        }
+        let message = state
+            .last_error
+            .lock()
+            .map_err(|e| e.to_string())?
+            .clone()
+            .unwrap_or_else(|| format!("Reconnecting automatically (attempt {attempt})…"));
         return Ok(Status {
-            phase: "connected".into(),
+            phase: "reconnecting".into(),
             message,
             profile_ready,
-            mode: tunnel.mode.clone(),
-            apps: tunnel.apps.clone(),
-            traffic: Some(tunnel.traffic()),
-            proxy: tunnel.proxy.clone(),
-            policy: Some(policy),
+            mode: request.mode,
+            apps: request.apps,
+            traffic: None,
+            proxy: None,
+            policy: None,
+            reconnect: Some(ReconnectStatus {
+                attempt,
+                unlimited: true,
+            }),
         });
+    }
+    if let supervisor::Probe::Failed(error) = probe {
+        *state.last_error.lock().map_err(|e| e.to_string())? = Some(error);
     }
     let error = state.last_error.lock().map_err(|e| e.to_string())?;
     Ok(Status {
@@ -488,6 +856,7 @@ fn get_status(state: &AppState) -> Result<Status> {
         traffic: None,
         proxy: None,
         policy: None,
+        reconnect: None,
     })
 }
 
@@ -511,8 +880,8 @@ fn clear_traffic_history(state: tauri::State<AppState>) -> Result<()> {
         .operation
         .try_lock()
         .map_err(|_| "Another operation is running.")?;
-    if state.tunnel.lock().map_err(|e| e.to_string())?.is_some() {
-        return Err("Disconnect before clearing history.".into());
+    if state.session_active()? {
+        return Err("Disconnect or stop reconnecting before clearing history.".into());
     }
     let path = state.directory.join("traffic-history.dpapi");
     if path.exists() {
@@ -556,9 +925,10 @@ fn main() {
             }
             app.manage(AppState {
                 directory,
-                operation: Mutex::new(()),
-                tunnel: Mutex::new(None),
-                last_error: Mutex::new(None),
+                operation: Arc::new(Mutex::new(())),
+                tunnel: Arc::new(Mutex::new(None)),
+                last_error: Arc::new(Mutex::new(None)),
+                supervisor: Arc::new(Mutex::new(None)),
             });
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
@@ -590,15 +960,35 @@ fn main() {
     match app {
         Ok(app) => app.run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                if let Ok(mut active) = app.state::<AppState>().tunnel.lock() {
-                    if let Some(tunnel) = active.as_mut() {
-                        if tunnel.check().is_err() {
-                            if let Some(monitor) = &mut tunnel.monitor {
-                                let _ = monitor.finish("error");
-                            }
-                        }
+                let state = app.state::<AppState>();
+                let supervisor = {
+                    let mut slot = match state.supervisor.lock() {
+                        Ok(slot) => slot,
+                        Err(_) => return,
+                    };
+                    slot.take()
+                };
+                if let Some(mut supervisor) = supervisor {
+                    supervisor.stop.store(true, Ordering::SeqCst);
+                    if let Some(handle) = supervisor.handle.take() {
+                        let _ = handle.join();
                     }
-                    active.take();
+                }
+                let active = state
+                    .tunnel
+                    .lock()
+                    .ok()
+                    .and_then(|mut active| active.take());
+                if let Some(mut tunnel) = active {
+                    let outcome = if tunnel.check().is_ok() {
+                        "completed"
+                    } else {
+                        "error"
+                    };
+                    if let Some(monitor) = tunnel.monitor.as_mut() {
+                        let _ = monitor.finish(outcome);
+                    }
+                    drop(tunnel);
                 }
             }
         }),
@@ -631,7 +1021,7 @@ mod tests {
         assert_eq!(policy.default, routing::Route::Vpn);
         assert!(policy.rules.is_empty());
         let (mode, policy) = connection_plan(&settings, "proxy", &[]).unwrap();
-        assert_eq!(mode, "policy");
+        assert_eq!(mode, "proxy");
         assert_eq!(policy.default, routing::Route::Direct);
         assert_eq!(policy.rules.len(), 1);
         assert_eq!(policy.rules[0].r#match.exe, settings.apps.first().cloned());
@@ -647,14 +1037,12 @@ mod tests {
                 },
             }],
         };
-        settings.policy = Some(
-            routing::SavedPolicy {
-                revision: "0".into(),
-                policy: saved.clone(),
-            },
-        );
+        settings.policy = Some(routing::SavedPolicy {
+            revision: "0".into(),
+            policy: saved.clone(),
+        });
         let (mode, policy) = connection_plan(&settings, "proxy", &[]).unwrap();
-        assert_eq!(mode, "policy");
+        assert_eq!(mode, "proxy");
         assert_eq!(policy, saved);
         settings.save(directory.path()).unwrap();
     }

@@ -8,6 +8,7 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -23,7 +24,14 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
     cmd
 }
 
-pub fn output(cmd: &mut Command, input: &[u8], timeout: u64) -> Result<Vec<u8>> {
+pub const CANCELLED: &str = "CloakLink operation cancelled.";
+
+fn run_output(
+    cmd: &mut Command,
+    input: &[u8],
+    timeout: u64,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>> {
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -48,6 +56,11 @@ pub fn output(cmd: &mut Command, input: &[u8], timeout: u64) -> Result<Vec<u8>> 
     let err = std::thread::spawn(move || read(Box::new(stderr)));
     let start = Instant::now();
     let exit = loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CANCELLED.into());
+        }
         if let Some(exit) = child.try_wait().map_err(|e| e.to_string())? {
             break exit;
         }
@@ -73,6 +86,19 @@ pub fn output(cmd: &mut Command, input: &[u8], timeout: u64) -> Result<Vec<u8>> 
             .collect());
     }
     Ok(bytes)
+}
+
+pub fn output(cmd: &mut Command, input: &[u8], timeout: u64) -> Result<Vec<u8>> {
+    run_output(cmd, input, timeout, None)
+}
+
+pub fn output_cancel(
+    cmd: &mut Command,
+    input: &[u8],
+    timeout: u64,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
+    run_output(cmd, input, timeout, Some(cancel))
 }
 
 pub fn validate(settings: &Settings) -> Result<()> {

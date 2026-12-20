@@ -306,6 +306,48 @@ pub fn proxy_configuration(proxy: &LanProxy) -> Value {
     })
 }
 
+// Proxy mode is a LAN proxy server only: no TUN inbound or capture routes are included.
+pub fn proxy_mode_configuration(proxy: &LanProxy, physical: &str, local_dns: &str) -> Value {
+    let inbounds: Vec<Value> = [
+        ("socks", "lan-socks", proxy.settings.socks_port),
+        ("http", "lan-http", proxy.settings.http_port),
+    ]
+    .into_iter()
+    .map(|(kind, tag, port)| {
+        json!({"type":kind,"tag":tag,"listen":proxy.interface.address,
+            "listen_port":port,"users":[{"username":proxy.settings.username,"password":proxy.settings.password}]})
+    })
+    .collect();
+    json!({
+        "log":{"level":"info","timestamp":true},
+        "dns":{
+            "servers":[
+                {"type":"udp","tag":"remote","server":"1.1.1.1","detour":"vpn"},
+                {"type":"udp","tag":"local","server":local_dns,"detour":"direct"}
+            ],
+            "rules":[{"domain_suffix":["local","lan","home.arpa"],"server":"local"}],
+            "final":"remote","strategy":"ipv4_only","reverse_mapping":true
+        },
+        "inbounds":inbounds,
+        "outbounds":[
+            {"type":"direct","tag":"direct","bind_interface":physical,"domain_resolver":"local"},
+            {"type":"direct","tag":"vpn","bind_interface":VPN_ADAPTER,"domain_resolver":"remote"}
+        ],
+        "route":{
+            "rule_set":[{"type":"cloaklink","tag":"cloaklink-live"}],
+            "rules":[
+                {"ip_version":6,"action":"reject"},
+                {"network":"udp","action":"reject"},
+                {"source_ip_cidr":[proxy.interface.subnet],"invert":true,"action":"reject"},
+                {"action":"sniff","timeout":"300ms"},
+                {"rule_set":["cloaklink-live"],"ip_version":6,"action":"reject"},
+                {"rule_set":["cloaklink-live"],"action":"route","outbound":"vpn"}
+            ],
+            "final":"direct"
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,5 +465,83 @@ mod tests {
         );
         // No empty process matcher may accidentally route all of this PC through the VPN.
         assert!(rules.iter().all(|rule| rule.get("process_path").is_none()));
+    }
+
+    #[test]
+    fn proxy_mode_configuration_is_capture_free_authenticated_and_policy_aware() {
+        use crate::proxy::{LanInterface, ProxySettings};
+        let proxy = LanProxy {
+            settings: ProxySettings {
+                enabled: false,
+                address: "192.168.1.100".into(),
+                socks_port: 1081,
+                http_port: 8081,
+                username: "lan-user".into(),
+                password: "test-secret".into(),
+            },
+            interface: LanInterface {
+                name: "Ethernet".into(),
+                address: "192.168.1.100".into(),
+                subnet: "192.168.1.0/24".into(),
+                is_default: true,
+            },
+        };
+        let config = proxy_mode_configuration(&proxy, "Ethernet", "192.168.1.1");
+        assert!(config["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|inbound| inbound["type"] != "tun"));
+        let inbounds = config["inbounds"].as_array().unwrap();
+        assert_eq!(inbounds.len(), 2);
+        assert_eq!(inbounds[0]["type"], "socks");
+        assert_eq!(inbounds[1]["type"], "http");
+        for inbound in inbounds {
+            assert_eq!(inbound["listen"], "192.168.1.100");
+            assert_eq!(
+                inbound["users"],
+                json!([{"username":"lan-user","password":"test-secret"}])
+            );
+        }
+        assert_eq!(inbounds[0]["listen_port"], 1081);
+        assert_eq!(inbounds[1]["listen_port"], 8081);
+        assert_eq!(
+            config["route"]["rule_set"],
+            json!([{"type":"cloaklink","tag":"cloaklink-live"}])
+        );
+        let rules = config["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0], json!({"ip_version":6,"action":"reject"}));
+        assert_eq!(rules[1], json!({"network":"udp","action":"reject"}));
+        assert_eq!(
+            rules[2],
+            json!({"source_ip_cidr":["192.168.1.0/24"],"invert":true,"action":"reject"})
+        );
+        assert_eq!(rules[3], json!({"action":"sniff","timeout":"300ms"}));
+        assert_eq!(
+            rules[4],
+            json!({"rule_set":["cloaklink-live"],"ip_version":6,"action":"reject"})
+        );
+        assert_eq!(
+            rules[5],
+            json!({"rule_set":["cloaklink-live"],"action":"route","outbound":"vpn"})
+        );
+        assert_eq!(config["route"]["final"], "direct");
+        assert_eq!(
+            config["outbounds"],
+            json!([
+                {"type":"direct","tag":"direct","bind_interface":"Ethernet","domain_resolver":"local"},
+                {"type":"direct","tag":"vpn","bind_interface":VPN_ADAPTER,"domain_resolver":"remote"}
+            ])
+        );
+        assert_eq!(
+            config["dns"]["servers"],
+            json!([
+                {"type":"udp","tag":"remote","server":"1.1.1.1","detour":"vpn"},
+                {"type":"udp","tag":"local","server":"192.168.1.1","detour":"direct"}
+            ])
+        );
+        assert_eq!(config["dns"]["strategy"], "ipv4_only");
+        assert_eq!(config["dns"]["reverse_mapping"], true);
+        assert!(config.get("experimental").is_none());
     }
 }

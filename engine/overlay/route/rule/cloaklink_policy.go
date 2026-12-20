@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -18,6 +19,21 @@ import (
 )
 
 const CloakLinkPolicyTag = "cloaklink-live"
+
+const (
+	CloakLinkProxySocksInbound = "lan-socks"
+	CloakLinkProxyHTTPInbound  = "lan-http"
+)
+
+// Proxy inbounds must never attribute a remote LAN client to a local process.
+// A loopback client can match only when Windows found its unambiguous owner,
+// and the proxy engine's own process is always suppressed.
+func SuppressCloakLinkProcess(inbound string, source netip.Addr, pid uint32) bool {
+	if inbound != CloakLinkProxySocksInbound && inbound != CloakLinkProxyHTTPInbound {
+		return false
+	}
+	return !source.IsLoopback() || pid == uint32(os.Getpid())
+}
 
 var ErrCloakLinkRevision = errors.New("policy revision conflict; read active revision before retrying")
 

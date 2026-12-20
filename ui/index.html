@@ -28,7 +28,7 @@
           <p class="eyebrow">YOUR SERVER. YOUR CONNECTION.</p>
           <h1>Connect simply.</h1>
           <p class="intro-copy">
-            VPN mode protects everything.<br />Proxy mode routes only what you choose.
+            VPN mode tunnels this PC.<br />Proxy mode is a proxy server only on your LAN.
           </p>
         </section>
         <p id="preview" class="preview" hidden>
@@ -45,7 +45,7 @@
               aria-pressed="true"
             >
               <span class="mode-switch-icon" aria-hidden="true">◈</span>
-              <span class="mode-switch-copy"><strong>VPN mode</strong><small>Everything goes through the VPN.</small></span>
+              <span class="mode-switch-copy"><strong>VPN mode</strong><small>Entire PC or selected apps use the VPN. Optional LAN proxy sharing.</small></span>
             </button>
             <button
               id="mode-proxy"
@@ -55,11 +55,11 @@
               aria-pressed="false"
             >
               <span class="mode-switch-icon" aria-hidden="true">⇄</span>
-              <span class="mode-switch-copy"><strong>Proxy mode</strong><small>Switch traffic on the fly.</small></span>
+              <span class="mode-switch-copy"><strong>Proxy mode</strong><small>Proxy server only on your LAN. No PC traffic is captured. Routed goes through VPN; Passthrough uses this PC’s network.</small></span>
             </button>
           </div>
           <p id="mode-description" class="mode-description">
-            All internet traffic uses the tunnel. LAN proxies live here too.
+            Entire PC or selected apps use the VPN. Optional LAN proxy sharing.
           </p>
         </section>
         <section class="connection-panel" aria-labelledby="connection-title">
@@ -266,7 +266,8 @@
               </div>
             </dl>
           </details>
-          <div id="vpn-mode-panel" class="right-column">
+          <div class="right-column">
+            <div id="vpn-mode-panel">
             <section
               class="panel routing-panel"
               aria-labelledby="routing-title"
@@ -332,19 +333,20 @@
                 </div>
               </fieldset>
             </section>
-            <section class="panel proxy-panel" aria-labelledby="proxy-title">
+            </div>
+            <section id="proxy-settings-panel" class="panel proxy-panel" aria-labelledby="proxy-title">
               <div class="section-heading">
                 <span class="step">03</span>
                 <h2 id="proxy-title">Share with your LAN</h2>
-                <span class="tag">VPN MODE</span>
+                <span id="proxy-panel-tag" class="tag">OPTIONAL · VPN MODE</span>
               </div>
-              <p class="section-copy">
+              <p id="proxy-panel-copy" class="section-copy">
                 SOCKS5 and HTTP access for devices on your router. Both use the
                 VPN and are available in VPN mode.
               </p>
               <form id="proxy-form">
                 <fieldset id="proxy-fields">
-                  <label class="check-label proxy-toggle" for="proxy-enabled">
+                  <label id="proxy-toggle" class="check-label proxy-toggle" for="proxy-enabled">
                     <input id="proxy-enabled" type="checkbox" />
                     <span
                       ><strong>Enable authenticated proxies</strong
@@ -356,8 +358,8 @@
                   <fieldset id="proxy-options" hidden disabled>
                     <div class="field">
                       <label for="proxy-address">Home network adapter</label>
-                      <select id="proxy-address">
-                        <option value="">Automatic — default route</option>
+                      <select id="proxy-address" required>
+                        <option value="auto">Automatic — default route</option>
                       </select>
                       <p id="proxy-subnet" class="hint">
                         Only devices on this adapter's subnet are allowed.
@@ -366,7 +368,7 @@
                         <button id="refresh-adapters" class="button secondary" type="button">Refresh adapters</button>
                         <button id="apply-proxy-adapter" class="button secondary" type="button" hidden>Apply adapter</button>
                       </div>
-                      <p class="hint">Apply while connected without stopping the VPN. Devices must reconnect to the new proxy address. Automatic uses the default route at connect/apply time.</p>
+                      <p id="proxy-adapter-hint" class="hint">Apply while connected without stopping the VPN. Devices must reconnect to the new proxy address. Automatic uses the default route at connect/apply time.</p>
                     </div>
                     <div class="field-row proxy-ports">
                       <div class="field">
@@ -436,48 +438,51 @@
                 </div>
               </dl>
             </section>
-          </div>
           <section id="proxy-mode-panel" class="panel proxy-mode-panel" hidden>
             <div class="section-heading">
               <span class="step">02</span>
               <h2>Proxy mode</h2>
-              <span class="tag">LIVE ROUTING</span>
+              <span class="tag">LAN PROXY · LIVE ROUTING</span>
             </div>
             <p class="section-copy">
-              Choose where ordinary traffic goes. Then add rules in the
-              workbench below to switch specific processes, domains, or IPs to
-              the other route while connected.
+              Proxy server only on your LAN. No PC traffic is captured. Routed
+              goes through the VPN; Passthrough uses this PC’s network. Choose
+              where proxy connections go by default, then switch specific
+              processes, domains, or IPs with rules.
             </p>
             <fieldset class="default-route-fieldset">
-              <legend>Default for unmatched traffic</legend>
+              <legend>Default for unmatched proxy connections</legend>
               <div class="mode-grid two">
                 <label class="mode-card">
                   <input type="radio" name="policy-default" value="direct" checked />
                   <span class="mode-icon" aria-hidden="true">⇢</span>
                   <strong>Passthrough</strong>
-                  <span>All requests use this computer's network, not the VPN.</span>
+                  <span>Proxy connections use this computer’s network, not the VPN.</span>
                 </label>
                 <label class="mode-card">
                   <input type="radio" name="policy-default" value="vpn" />
                   <span class="mode-icon" aria-hidden="true">◈</span>
                   <strong>Routed</strong>
-                  <span>All requests go through the VPN.</span>
+                  <span>Proxy connections go through the VPN.</span>
                 </label>
               </div>
             </fieldset>
             <p class="hint">
-              Add a rule for a domain, process, or IP to route it the opposite
-              way. Rules override this default. Change or add rules live while
-              connected; existing connections keep their route until reopened.
+              Rules affect new proxy connections and override this default.
+              Process, EXE, and PID rules match only local clients where Windows
+              can identify the owning process; devices on your LAN match domain
+              and IP rules. Change or add rules live while connected; existing
+              connections keep their route until reopened.
             </p>
           </section>
+          </div>
         </div>
         <section id="live-pick" class="panel live-pick" aria-labelledby="live-title" hidden>
           <div class="traffic-heading">
-            <div><p class="eyebrow">PROXY MODE · <span id="live-count">0 PC flows observed</span></p><h2 id="live-title">Switch traffic on the fly.</h2></div>
+            <div><p class="eyebrow">PROXY MODE · <span id="live-count">0 LAN proxy flows observed</span></p><h2 id="live-title">Switch proxy traffic on the fly.</h2></div>
             <span class="tag">NEW CONNECTIONS ONLY</span>
           </div>
-          <p class="section-copy">Pick a process, executable, domain, or IP and choose where it goes. Rules override the Proxy mode default below. Applying does not move existing connections: reconnect the app to open new ones. Local and server safeguards take precedence; this is not a kill switch.</p>
+          <p class="section-copy">Pick a process, executable, domain, or IP and choose where it goes. Rules affect new proxy connections and override the Proxy mode default. Process, EXE, and PID rules only match local clients where process identity is available; LAN devices match domain and IP rules. Applying does not move existing connections: reconnect the app to open new ones. Local and server safeguards take precedence; this is not a kill switch.</p>
           <p id="policy-state" class="policy-state" role="status">Loading routing rules…</p>
           <form id="pick-form">
             <fieldset id="pick-fields" disabled>
@@ -507,7 +512,7 @@
           </div>
           <p id="policy-warning" class="policy-warning" role="status" hidden></p>
           <div class="policy-footer">
-            <p id="policy-result" class="hint" role="status">Changes apply live to new connections. Save rules to restore them in Proxy mode after reconnect.</p>
+            <p id="policy-result" class="hint" role="status">Changes apply live to new proxy connections. Save rules to restore them in Proxy mode after reconnect.</p>
             <div class="pick-actions"><button id="policy-discard" class="button secondary" type="button">Discard draft / reload</button><button id="policy-apply" class="button secondary" type="button">Apply live</button><button id="policy-save" class="button primary" type="button">Save rules</button></div>
           </div>
         </section>

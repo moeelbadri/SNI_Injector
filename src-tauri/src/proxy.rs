@@ -34,6 +34,14 @@ impl ProxySettings {
         if !self.enabled {
             return Ok(());
         }
+        self.validate_fields()
+    }
+
+    pub fn validate_required(&self) -> Result<()> {
+        self.validate_fields()
+    }
+
+    fn validate_fields(&self) -> Result<()> {
         if !self.address.is_empty()
             && !self
                 .address
@@ -63,13 +71,34 @@ impl ProxySettings {
         if !self.enabled {
             return Ok(None);
         }
-        let interface = interfaces()?.into_iter().find(|nic| {
-            if self.address.is_empty() { nic.is_default } else { nic.address == self.address }
-        }).ok_or("No private LAN address is available on the selected adapter/default route. Refresh the adapters or select another one.")?;
         Ok(Some(LanProxy {
             settings: self.clone(),
-            interface,
+            interface: self.resolve_interface()?,
         }))
+    }
+
+    pub fn resolve_required(&self) -> Result<LanProxy> {
+        self.validate_required()?;
+        Ok(LanProxy {
+            settings: self.clone(),
+            interface: self.resolve_interface()?,
+        })
+    }
+
+    fn resolve_interface(&self) -> Result<LanInterface> {
+        interfaces()?
+            .into_iter()
+            .find(|nic| {
+                if self.address.is_empty() {
+                    nic.is_default
+                } else {
+                    nic.address == self.address
+                }
+            })
+            .ok_or_else(|| {
+                "No private LAN address is available on the selected adapter/default route. Refresh the adapters or select another one."
+                    .into()
+            })
     }
 }
 
@@ -248,5 +277,40 @@ mod tests {
         .validate()
         .is_err());
         assert!(ProxySettings::default().validate().is_ok());
+    }
+
+    #[test]
+    fn proxy_mode_requires_fields_even_when_vpn_toggle_is_off() {
+        let disabled_but_valid = ProxySettings {
+            enabled: false,
+            address: "192.168.1.100".into(),
+            username: "lan-user".into(),
+            password: "test-secret".into(),
+            ..Default::default()
+        };
+        assert!(disabled_but_valid.validate().is_ok());
+        assert!(disabled_but_valid.validate_required().is_ok());
+        assert!(!disabled_but_valid.enabled);
+        for invalid in [
+            ProxySettings {
+                username: String::new(),
+                ..disabled_but_valid.clone()
+            },
+            ProxySettings {
+                password: " ".into(),
+                ..disabled_but_valid.clone()
+            },
+            ProxySettings {
+                http_port: disabled_but_valid.socks_port,
+                ..disabled_but_valid.clone()
+            },
+            ProxySettings {
+                address: "8.8.8.8".into(),
+                ..disabled_but_valid.clone()
+            },
+        ] {
+            assert!(invalid.validate().is_ok());
+            assert!(invalid.validate_required().is_err());
+        }
     }
 }

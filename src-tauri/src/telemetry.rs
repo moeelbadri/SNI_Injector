@@ -116,6 +116,7 @@ pub struct Monitor {
     directory: PathBuf,
     port: u16,
     secret: String,
+    primary_origin: String,
     pub proxy_api: Option<(u16, String)>,
     client: reqwest::blocking::Client,
     pub view: View,
@@ -125,7 +126,13 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn start(directory: &Path, mode: &str, port: u16, secret: String) -> Result<Self> {
+    pub fn start(
+        directory: &Path,
+        mode: &str,
+        port: u16,
+        secret: String,
+        primary_origin: &str,
+    ) -> Result<Self> {
         let mut view = load(directory)?;
         view.sessions.insert(
             0,
@@ -146,6 +153,7 @@ impl Monitor {
             directory: directory.to_owned(),
             port,
             secret,
+            primary_origin: primary_origin.into(),
             proxy_api: None,
             client: reqwest::blocking::Client::builder()
                 .no_proxy()
@@ -210,9 +218,14 @@ impl Monitor {
                 .snapshot(self.port, &self.secret)?
                 .connections
                 .unwrap_or_default();
+            let primary_prefix = if self.primary_origin == "lanProxy" {
+                "proxy"
+            } else {
+                "pc"
+            };
             for connection in &mut connections {
-                connection.origin = "pc".into();
-                connection.id = format!("pc:{}", connection.id);
+                connection.origin = self.primary_origin.clone();
+                connection.id = format!("{primary_prefix}:{}", connection.id);
             }
             if let Some((port, secret)) = &self.proxy_api {
                 let mut proxy = self
@@ -307,9 +320,12 @@ impl Monitor {
     }
 
     pub fn finish(&mut self, outcome: &str) -> Result<()> {
-        if self.view.sessions[0].outcome == "active" {
-            self.view.sessions[0].outcome = outcome.into();
+        // Error cleanup can be reached by both the heartbeat and reconnect supervisor.
+        // Once a session leaves "active", finishing again is a no-op.
+        if self.view.sessions[0].outcome != "active" {
+            return Ok(());
         }
+        self.view.sessions[0].outcome = outcome.into();
         self.view.sessions[0].updated_at = now();
         self.save()
     }
@@ -361,7 +377,8 @@ mod tests {
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
             }
         });
-        let mut monitor = Monitor::start(directory.path(), "apps", port, "secret".into()).unwrap();
+        let mut monitor =
+            Monitor::start(directory.path(), "apps", port, "secret".into(), "pc").unwrap();
         // Both controllers contribute to one VPN session, including cumulative proxy deltas.
         monitor.proxy_api = Some((port, "proxy-secret".into()));
         let mut traffic = TrafficStats::default();
@@ -415,6 +432,7 @@ mod tests {
         assert!(monitor.view.connections.is_empty());
         server.join().unwrap();
         monitor.finish("completed").unwrap();
+        monitor.finish("error").unwrap();
         let loaded = load(directory.path()).unwrap();
         assert_eq!(
             (loaded.sessions[0].download, loaded.sessions[0].upload),
@@ -424,12 +442,48 @@ mod tests {
         assert_eq!(loaded.sessions[0].outcome, "completed");
         let encrypted = fs::read(directory.path().join("traffic-history.dpapi")).unwrap();
         assert!(!String::from_utf8_lossy(&encrypted).contains("example.com"));
-        let restarted = Monitor::start(directory.path(), "system", 1, "new-secret".into()).unwrap();
+        let restarted =
+            Monitor::start(directory.path(), "system", 1, "new-secret".into(), "pc").unwrap();
         assert_eq!(restarted.view.sessions.len(), 2);
         assert_eq!(
             load(directory.path()).unwrap().sessions[0].outcome,
             "interrupted"
         );
         assert_eq!(restarted.view.sessions[1].domains[0].upload, 23);
+    }
+
+    #[test]
+    fn proxy_mode_primary_connections_use_lan_proxy_origin() {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let body = json!({"connections":[{
+                "id":"flow",
+                "metadata":{"host":"example.com","destinationIP":"1.2.3.4",
+                    "destinationPort":"443","network":"tcp","processPath":""},
+                "download":10,"upload":5,"chains":["vpn"]
+            }]})
+            .to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        });
+        let mut monitor =
+            Monitor::start(directory.path(), "proxy", port, "secret".into(), "lanProxy").unwrap();
+        monitor.sample(TrafficStats::default());
+        assert_eq!(monitor.view.connections.len(), 1);
+        assert_eq!(monitor.view.connections[0].origin, "lanProxy");
+        assert_eq!(monitor.view.connections[0].id, "proxy:flow");
+        server.join().unwrap();
     }
 }

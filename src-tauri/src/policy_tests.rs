@@ -8,9 +8,10 @@ fn app(
     let app = mock_builder()
         .manage(AppState {
             directory: directory.to_owned(),
-            operation: Mutex::new(()),
-            tunnel: Mutex::new(None),
-            last_error: Mutex::new(None),
+            operation: Arc::new(Mutex::new(())),
+            tunnel: Arc::new(Mutex::new(None)),
+            last_error: Arc::new(Mutex::new(None)),
+            supervisor: Arc::new(Mutex::new(None)),
         })
         .invoke_handler(tauri::generate_handler![
             get_policy,
@@ -155,6 +156,48 @@ fn policy_ipc_rejects_invalid_or_process_persistent_rules_without_writing() {
         json!({"baseRevision":"0","policy":{"default":"direct","rules":[]}})
     )
     .is_err());
+}
+
+#[test]
+fn policy_and_settings_commands_reject_while_reconnecting() {
+    let directory = tempfile::tempdir().unwrap();
+    Settings::default().save(directory.path()).unwrap();
+    let (owner, window) = app(directory.path());
+    let state = owner.state::<AppState>();
+    *state.supervisor.lock().unwrap() = Some(Supervisor {
+        stop: Arc::new(AtomicBool::new(false)),
+        attempt: Arc::new(AtomicU64::new(3)),
+        request: supervisor::Request {
+            mode: "proxy".into(),
+            apps: vec![],
+        },
+        handle: None,
+    });
+    assert!(invoke(
+        &window,
+        "save_policy",
+        json!({"baseRevision":"0","policy":{"default":"direct","rules":[]}})
+    )
+    .is_err());
+    assert!(invoke(
+        &window,
+        "save_settings",
+        json!({"settings": serde_json::to_value(Settings::default()).unwrap()})
+    )
+    .is_err());
+    assert!(invoke(&window, "save_apps", json!({"apps":[r"C:\Apps\app.exe"]})).is_err());
+    let status = invoke(&window, "status", json!({})).unwrap();
+    assert_eq!(status["phase"], "reconnecting");
+    assert_eq!(status["mode"], "proxy");
+    assert_eq!(status["reconnect"]["attempt"], 3);
+    assert_eq!(status["reconnect"]["unlimited"], true);
+    state.supervisor.lock().unwrap().take();
+    assert!(invoke(
+        &window,
+        "save_policy",
+        json!({"baseRevision":"0","policy":{"default":"direct","rules":[]}})
+    )
+    .is_ok());
 }
 
 // Explicit opt-in: runs real TUN/Cloak/OpenVPN through Tauri's command dispatcher,

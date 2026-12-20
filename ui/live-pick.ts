@@ -147,7 +147,7 @@ export class LivePick {
     this.policyKnown = true;
     if (previousSession !== this.view.active?.session) {
       el("policy-result").textContent = this.view.active
-        ? "New VPN session. Check the live rule revision above; previous-session apply results no longer apply."
+        ? "New proxy session. Check the live rule revision above; previous-session apply results no longer apply."
         : "Disconnected. Session-only routing changes have ended; saved rules remain available in Proxy mode.";
     }
     if (!this.dirty) this.reset();
@@ -255,7 +255,12 @@ export class LivePick {
   }
 
   pickFlow(flow: Flow, kind: "process" | "exe" | "ipCidr" | "domain"): void {
-    if (!this.available || this.stale || flow.origin !== "pc") return;
+    if (
+      !this.available ||
+      this.stale ||
+      (flow.origin !== "lanProxy" && flow.origin !== "pc")
+    )
+      return;
     const m = flow.metadata;
     if (kind === "process") {
       if (m.processID > 0 && /^[1-9]\d*$/.test(m.processBirth))
@@ -382,7 +387,7 @@ export class LivePick {
     el<HTMLButtonElement>("pick-add").disabled = kind === "process";
     el("pick-help").textContent =
       kind === "process"
-        ? "Use Pick PID below or on a live connection. PID + creation time targets only that process instance."
+        ? "Use Pick PID below or on a live connection. PID + creation time targets only that process instance. LAN devices have no local process identity; use domain or IP rules for them."
         : kind === "domain"
           ? "Exact domain or *.example.com. Wildcards match subdomains, not the apex. DNS attribution may be unavailable."
           : kind === "ipCidr"
@@ -454,7 +459,7 @@ export class LivePick {
         );
     }
     el("live-count").textContent =
-      `${this.flows.filter((f) => f.origin === "pc").length} PC flows observed`;
+      `${this.flows.filter((f) => f.origin === "lanProxy" || f.origin === "pc").length} LAN proxy flows observed`;
     this.renderProcesses();
   }
 }

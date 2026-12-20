@@ -450,6 +450,9 @@ h2 {
   display: grid;
   gap: 20px;
 }
+#proxy-mode-panel {
+  order: -1;
+}
 .proxy-toggle strong,
 .proxy-toggle small {
   display: block;
@@ -743,6 +746,10 @@ h3 span {
 .status-dot[data-phase="connecting"] {
   background: #b98535;
   animation: pulse 1.5s infinite;
+}
+.status-dot[data-phase="reconnecting"] {
+  background: #b98535;
+  animation: pulse 1s infinite;
 }
 .status-dot[data-phase="error"] {
   background: #ad5142;

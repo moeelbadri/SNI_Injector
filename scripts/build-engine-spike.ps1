@@ -61,7 +61,7 @@ try {
         patchSha256 = (Get-FileHash (Join-Path $engine 'integration.patch') -Algorithm SHA256).Hash.ToLowerInvariant()
         sourceSha256 = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
     } | ConvertTo-Json | Set-Content (Join-Path $output 'build.json') -Encoding utf8
-    Write-Host "Verified live-policy engine: $output (used for app PC capture; official sing-box retained for LAN proxies)."
+    Write-Host "Verified live-policy engine: $output (used for PC capture in VPN mode and as the capture-free LAN proxy engine in Proxy mode; official sing-box serves optional VPN-mode LAN proxies)."
 } finally {
     foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
     Remove-Item $temp -Recurse -Force

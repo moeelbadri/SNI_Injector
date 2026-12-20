@@ -3,6 +3,7 @@ package rule_test
 import (
 	"errors"
 	"net/netip"
+	"os"
 	"strconv"
 	"sync"
 	"testing"
@@ -12,6 +13,53 @@ import (
 	"github.com/sagernet/sing-box/route/rule"
 	M "github.com/sagernet/sing/common/metadata"
 )
+
+func TestCloakLinkSuppressProxyProcess(t *testing.T) {
+	loopback := netip.MustParseAddr("127.0.0.1")
+	lanClient := netip.MustParseAddr("192.168.1.50")
+	own := uint32(os.Getpid())
+	client := uint32(4242)
+	if !rule.SuppressCloakLinkProcess(rule.CloakLinkProxySocksInbound, lanClient, client) {
+		t.Fatal("remote proxy client must not get a local process identity")
+	}
+	if !rule.SuppressCloakLinkProcess(rule.CloakLinkProxyHTTPInbound, lanClient, client) {
+		t.Fatal("remote HTTP proxy client must not get a local process identity")
+	}
+	if !rule.SuppressCloakLinkProcess(rule.CloakLinkProxySocksInbound, loopback, own) {
+		t.Fatal("engine process must never be attributed to a proxy client")
+	}
+	if rule.SuppressCloakLinkProcess(rule.CloakLinkProxySocksInbound, loopback, client) {
+		t.Fatal("unambiguous loopback client owner should remain matchable")
+	}
+	if rule.SuppressCloakLinkProcess("capture", lanClient, client) {
+		t.Fatal("capture inbound process attribution must be unchanged")
+	}
+}
+
+func TestCloakLinkProxyInboundProcessRulesNeedOwner(t *testing.T) {
+	p := rule.NewCloakLinkPolicy(rule.CloakLinkPolicyTag)
+	_, err := p.Apply(rule.CloakLinkUpdate{BaseRevision: "0", Default: "vpn", Rules: []rule.CloakLinkRule{
+		{ID: "exe-rule", Route: "direct", Match: rule.CloakLinkMatch{EXE: `C:\Apps\client.exe`}},
+		{ID: "pid-rule", Route: "direct", Match: rule.CloakLinkMatch{Process: &rule.CloakLinkInstance{PID: 4242, Birth: "134388258872818079"}}},
+		{ID: "domain-rule", Route: "direct", Match: rule.CloakLinkMatch{Domain: "lan.example.com"}},
+		{ID: "ip-rule", Route: "vpn", Match: rule.CloakLinkMatch{IPCIDR: "198.18.0.0/24"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withoutOwner := adapter.InboundContext{Inbound: rule.CloakLinkProxySocksInbound, Domain: "lan.example.com", Destination: M.Socksaddr{Addr: netip.MustParseAddr("198.18.0.9")}}
+	if p.Match(&withoutOwner) || withoutOwner.CloakLinkDecision.RuleID != "domain-rule" {
+		t.Fatalf("domain rule must still match without process owner: %+v", withoutOwner.CloakLinkDecision)
+	}
+	ipOnly := adapter.InboundContext{Inbound: rule.CloakLinkProxyHTTPInbound, Destination: M.Socksaddr{Addr: netip.MustParseAddr("198.18.0.9")}}
+	if !p.Match(&ipOnly) || ipOnly.CloakLinkDecision.RuleID != "ip-rule" {
+		t.Fatalf("ip rule must still match without process owner: %+v", ipOnly.CloakLinkDecision)
+	}
+	withOwner := adapter.InboundContext{Inbound: rule.CloakLinkProxySocksInbound, Destination: M.Socksaddr{Addr: netip.MustParseAddr("198.18.0.9")}, ProcessInfo: &process.Info{ProcessID: 4242, ProcessBirth: 134388258872818079, ProcessPath: `C:\Apps\client.exe`}}
+	if p.Match(&withOwner) || withOwner.CloakLinkDecision.RuleID != "exe-rule" {
+		t.Fatalf("loopback owner should match the first process rule: %+v", withOwner.CloakLinkDecision)
+	}
+}
 
 func TestCloakLinkPolicyContract(t *testing.T) {
 	p := rule.NewCloakLinkPolicy(rule.CloakLinkPolicyTag)

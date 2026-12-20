@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { LivePick, type Flow } from "./live-pick";
 
-type Mode = "apps" | "system" | "policy";
+type Mode = "apps" | "system" | "proxy";
 type AppMode = "vpn" | "proxy";
 type ProxySettings = {
   enabled: boolean;
@@ -60,13 +60,14 @@ type TrafficHistory = {
   error: string | null;
 };
 type Status = {
-  phase: "disconnected" | "connecting" | "connected" | "error";
+  phase: "disconnected" | "connecting" | "connected" | "reconnecting" | "error";
   message: string;
   profileReady: boolean;
   mode: string;
   apps: string[];
   proxy: { address: string; socksPort: number; httpPort: number } | null;
   policy: { confirmed: boolean } | null;
+  reconnect: { attempt: number; unlimited: boolean } | null;
   traffic: {
     uptimeSeconds: number;
     downloadBytes: number;
@@ -119,12 +120,17 @@ const keyPassphrase = element<HTMLInputElement>("key-passphrase");
 const consent = element<HTMLInputElement>("consent");
 const form = element<HTMLFormElement>("server-form");
 const proxyForm = element<HTMLFormElement>("proxy-form");
+const proxyToggle = element<HTMLElement>("proxy-toggle");
 const proxyEnabled = element<HTMLInputElement>("proxy-enabled");
+const proxyOptions = element<HTMLFieldSetElement>("proxy-options");
 const proxyAddress = element<HTMLSelectElement>("proxy-address");
 const proxySocksPort = element<HTMLInputElement>("proxy-socks-port");
 const proxyHttpPort = element<HTMLInputElement>("proxy-http-port");
 const proxyUser = element<HTMLInputElement>("proxy-user");
 const proxyPassword = element<HTMLInputElement>("proxy-password");
+const proxyAdapterHint = element<HTMLElement>("proxy-adapter-hint");
+const refreshAdapters = element<HTMLButtonElement>("refresh-adapters");
+const applyProxyAdapter = element<HTMLButtonElement>("apply-proxy-adapter");
 const provision = element<HTMLButtonElement>("provision");
 const connect = element<HTMLButtonElement>("connect");
 const modes = [
@@ -151,6 +157,7 @@ let state: Status = {
   traffic: null,
   proxy: null,
   policy: null,
+  reconnect: null,
 };
 let appMode: AppMode = "vpn";
 let vpnScope: "apps" | "system" = "system";
@@ -189,7 +196,7 @@ const livePick = new LivePick(command, action);
 
 function sessionLabel(session: Session): string {
   const route =
-    session.mode === "policy"
+    session.mode === "proxy" || session.mode === "policy"
       ? "Proxy mode"
       : session.mode === "system"
         ? "VPN mode"
@@ -313,9 +320,9 @@ function renderTraffic(): void {
           formatBytes(c.upload),
           formatBytes(total(c)),
         ],
-        `${c.chains.includes("vpn") ? "VPN" : c.chains.includes("direct") ? "Direct" : "Other"} · ${c.origin === "lanProxy" ? "LAN proxy · no PC process picks" : m.processPath || "Process unavailable"}${m.processID ? ` · PID ${m.processID}` : ""} · ${m.network.toUpperCase()} · ${m.destinationIP || m.host}:${m.destinationPort}${m.cloaklink ? ` · revision ${m.cloaklink.revision} · ${m.cloaklink.ruleId || "default"}` : " · safeguard / preset"}`,
+          `${c.chains.includes("vpn") ? "VPN" : c.chains.includes("direct") ? "Direct" : "Other"} · ${c.origin === "lanProxy" ? `LAN proxy · ${m.processPath || "LAN device (no PC process)"}` : m.processPath || "Process unavailable"}${m.processID ? ` · PID ${m.processID}` : ""} · ${m.network.toUpperCase()} · ${m.destinationIP || m.host}:${m.destinationPort}${m.cloaklink ? ` · revision ${m.cloaklink.revision} · ${m.cloaklink.ruleId || "default"}` : " · safeguard / preset"}`,
       );
-      if (c.origin === "pc" && appMode === "proxy") {
+      if ((c.origin === "lanProxy" || c.origin === "pc") && appMode === "proxy") {
         const picks = document.createElement("div");
         picks.className = "pick-actions";
         for (const [kind, label, known] of [
@@ -354,7 +361,7 @@ function renderTraffic(): void {
           formatBytes(total(s)),
           "",
         ],
-          `${s.mode === "policy" ? "Proxy mode" : s.mode === "system" ? "VPN mode" : "VPN mode · Selected apps"} · ${s.outcome}${s.outcome === "interrupted" ? " · last checkpoint only" : ""}`,
+          `${s.mode === "proxy" || s.mode === "policy" ? "Proxy mode" : s.mode === "system" ? "VPN mode" : "VPN mode · Selected apps"} · ${s.outcome}${s.outcome === "interrupted" ? " · last checkpoint only" : ""}`,
       );
       const button = document.createElement("button");
       button.textContent = "View domains";
@@ -472,7 +479,11 @@ function showError(error: unknown): void {
   box.hidden = false;
 }
 function locked(): boolean {
-  return state.phase === "connecting" || state.phase === "connected";
+  return (
+    state.phase === "connecting" ||
+    state.phase === "connected" ||
+    state.phase === "reconnecting"
+  );
 }
 function formatBytes(bytes: number): string {
   if (bytes === 0) return "0 B";
@@ -509,7 +520,7 @@ function settings(): Settings {
     apps: [...apps],
     proxy: {
       enabled: proxyEnabled.checked,
-      address: proxyAddress.value,
+      address: proxyAddress.value === "auto" ? "" : proxyAddress.value,
       socksPort: Number(proxySocksPort.value),
       httpPort: Number(proxyHttpPort.value),
       username: proxyUser.value,
@@ -549,25 +560,57 @@ function renderApps(): void {
 function render(): void {
   const unavailable = busy || !initialized || (desktop && !statusKnown);
   const vpnPanelActive = appMode === "vpn";
+  const proxyModeActive = appMode === "proxy";
+  const proxyRequired = proxyModeActive || proxyEnabled.checked;
+  const reconnecting = state.phase === "reconnecting";
   element<HTMLFieldSetElement>("settings-fields").disabled =
     unavailable || locked();
   element<HTMLFieldSetElement>("routing-fields").disabled =
     unavailable || locked();
-  element<HTMLFieldSetElement>("proxy-fields").disabled =
-    unavailable || state.phase === "connecting";
+  const proxyFields = element<HTMLFieldSetElement>("proxy-fields");
+  proxyFields.disabled =
+    unavailable ||
+    state.phase === "connecting" ||
+    (proxyModeActive && locked());
+  proxyToggle.hidden = proxyModeActive;
+  proxyOptions.hidden = !proxyRequired;
+  proxyOptions.disabled = !proxyRequired;
   for (const input of [proxyEnabled, proxySocksPort, proxyHttpPort, proxyUser, proxyPassword])
     input.disabled = locked();
-  element<HTMLButtonElement>("apply-proxy-adapter").hidden = state.phase !== "connected";
-  element<HTMLButtonElement>("apply-proxy-adapter").disabled = unavailable || !proxyEnabled.checked;
-  element<HTMLFieldSetElement>("proxy-options").disabled =
-    !proxyEnabled.checked;
-  element("proxy-options").hidden = !proxyEnabled.checked;
-  const nic = lanInterfaces.find((nic) => proxyAddress.value ? nic.address === proxyAddress.value : nic.isDefault);
+  proxyAddress.disabled =
+    unavailable ||
+    state.phase === "connecting" ||
+    state.phase === "reconnecting" ||
+    (proxyModeActive && locked());
+  refreshAdapters.disabled =
+    unavailable ||
+    state.phase === "connecting" ||
+    state.phase === "reconnecting" ||
+    (proxyModeActive && locked());
+  applyProxyAdapter.hidden = state.phase !== "connected" || proxyModeActive;
+  applyProxyAdapter.disabled =
+    unavailable || !proxyEnabled.checked || proxyModeActive;
+  proxyAdapterHint.textContent = proxyModeActive
+    ? "Disconnect before changing proxy settings in Proxy mode. Listener and adapter settings are locked while Proxy mode is active."
+    : "Apply while connected without stopping the VPN. Devices must reconnect to the new proxy address. Automatic uses the default route at connect/apply time.";
+  element("proxy-title").textContent = proxyModeActive
+    ? "LAN proxy settings"
+    : "Share with your LAN";
+  element("proxy-panel-tag").textContent = proxyModeActive
+    ? "REQUIRED · PROXY MODE"
+    : "OPTIONAL · VPN MODE";
+  element("proxy-panel-copy").textContent = proxyModeActive
+    ? "Required for Proxy mode. SOCKS5 and HTTP listeners bind to the selected private LAN adapter. Routed proxy connections use the VPN; Passthrough uses this PC’s network."
+    : "SOCKS5 and HTTP access for devices on your router. Both use the VPN and are available in VPN mode.";
+  const selectedAddress = proxyAddress.value === "auto" ? "" : proxyAddress.value;
+  const nic = lanInterfaces.find((item) =>
+    selectedAddress ? item.address === selectedAddress : item.isDefault,
+  );
   element("proxy-subnet").textContent = nic
     ? `${nic.name} · ${nic.address}. Only ${nic.subnet} may connect.`
     : "No private LAN address available. Refresh or choose Ethernet / Wi-Fi.";
   proxyHttpPort.setCustomValidity(
-    proxyEnabled.checked && proxyHttpPort.value === proxySocksPort.value
+    proxyRequired && proxyHttpPort.value === proxySocksPort.value
       ? "Choose different HTTP and SOCKS5 ports."
       : "",
   );
@@ -590,14 +633,15 @@ function render(): void {
     button.disabled = unavailable || locked();
   }
   modeDescription.textContent = vpnPanelActive
-    ? "All internet traffic uses the tunnel. LAN proxies live here too."
-    : "Your computer's network is the default. Route only what you choose.";
+    ? "Entire PC or selected apps use the VPN. Optional LAN proxy sharing."
+    : "Proxy server only on your LAN. No PC traffic is captured. Routed goes through VPN; Passthrough uses this PC’s network.";
   element("apps-section").hidden = vpnScope !== "apps";
   for (const radio of modes) radio.checked = radio.value === vpnScope;
   const titles = {
     disconnected: "Disconnected",
     connecting: "Connecting",
     connected: "Connected",
+    reconnecting: "Reconnecting",
     error: "Connection error",
   };
   element("status-title").textContent = titles[state.phase];
@@ -610,9 +654,13 @@ function render(): void {
     document.createTextNode(
       state.phase === "connecting"
         ? "Connecting…"
-        : locked()
-          ? "Disconnect"
-          : "Connect",
+        : reconnecting
+          ? busy
+            ? "Stopping…"
+            : "Stop"
+          : state.phase === "connected"
+            ? "Disconnect"
+            : "Connect",
     ),
   );
   const arrow = document.createElement("span");
@@ -627,10 +675,11 @@ function render(): void {
           vpnScope === "apps" &&
           apps.length === 0 &&
           !proxyEnabled.checked)));
-  element("connection-hint").textContent =
-    state.phase === "connected"
-      ? appMode === "proxy"
-        ? "Proxy mode: rules choose Routed or Passthrough for new connections. LAN stays local."
+  element("connection-hint").textContent = reconnecting
+    ? "Retrying automatically until you stop."
+    : state.phase === "connected"
+      ? proxyModeActive
+        ? "Proxy mode: rules choose Routed or Passthrough for new proxy connections. No PC traffic is captured."
         : vpnScope === "apps"
           ? apps.length === 0
             ? "LAN proxies use the tunnel. This PC's apps stay direct."
@@ -638,7 +687,9 @@ function render(): void {
           : "VPN mode: every app uses the tunnel. LAN stays local."
       : state.phase === "connecting"
         ? "Negotiating the tunnel. Setup may take up to 90 seconds."
-        : "Your connection is not being tunneled.";
+        : proxyModeActive
+          ? "Proxy listeners are not running."
+          : "Your connection is not being tunneled.";
   const traffic = state.phase === "connected" ? state.traffic : null;
   element("session-stats").hidden = !traffic;
   if (traffic) {
@@ -654,7 +705,12 @@ function render(): void {
   renderTraffic();
   livePick.context(
     state.phase === "connected" && appMode === "proxy",
-    desktop && statusKnown && !unavailable && state.phase !== "connecting" && appMode === "proxy",
+    desktop &&
+      statusKnown &&
+      !unavailable &&
+      state.phase !== "connecting" &&
+      state.phase !== "reconnecting" &&
+      appMode === "proxy",
     history.connections,
   );
 }
@@ -669,7 +725,7 @@ function applyStatus(next: Status): void {
   state = next;
   statusKnown = true;
   if (locked()) {
-    appMode = next.mode === "policy" ? "proxy" : "vpn";
+    appMode = next.mode === "proxy" ? "proxy" : "vpn";
     if (next.mode === "apps" || next.mode === "system") vpnScope = next.mode;
     if (next.mode === "apps") apps = [...next.apps];
   }
@@ -751,7 +807,11 @@ function displayMetadata(data: Metadata): void {
   element("metadata").hidden = false;
 }
 async function serverAction(create: boolean): Promise<void> {
-  if (!form.reportValidity() || !proxyForm.reportValidity()) return;
+  if (
+    !form.reportValidity() ||
+    (appMode === "vpn" && !proxyForm.reportValidity())
+  )
+    return;
   const snapshot = settings();
   if (!snapshot.host || !snapshot.user || !snapshot.container) {
     showError("Enter a host, SSH user, and container.");
@@ -809,14 +869,17 @@ for (const input of [host, user, port, container, sni, auth, password, privateKe
 }
 proxyForm.addEventListener("submit", (event) => event.preventDefault());
 async function refreshInterfaces(): Promise<void> {
-  const selected = proxyAddress.value;
+  const selected = proxyAddress.value || "auto";
   lanInterfaces = await command<LanInterface[]>("lan_interfaces");
   const defaultNic = lanInterfaces.find((nic) => nic.isDefault);
   proxyAddress.replaceChildren(new Option(
-    defaultNic ? `Automatic — ${defaultNic.name} (default route)` : "Automatic — default route unavailable", ""));
+    defaultNic ? `Automatic — ${defaultNic.name} (default route)` : "Automatic — default route unavailable", "auto"));
   for (const nic of lanInterfaces)
     proxyAddress.add(new Option(`${nic.name} · ${nic.address}${nic.isDefault ? " · default route" : ""}`, nic.address));
-  if (selected && !lanInterfaces.some((nic) => nic.address === selected))
+  if (
+    selected !== "auto" &&
+    !lanInterfaces.some((nic) => nic.address === selected)
+  )
     proxyAddress.add(new Option(`${selected} — unavailable`, selected));
   proxyAddress.value = selected;
   render();
@@ -827,7 +890,9 @@ element("refresh-adapters").addEventListener("click", () => {
 element("apply-proxy-adapter").addEventListener("click", () => {
   void action(async () => {
     try {
-      applyStatus(await command<Status>("change_proxy_interface", { address: proxyAddress.value }));
+      applyStatus(await command<Status>("change_proxy_interface", {
+        address: proxyAddress.value === "auto" ? "" : proxyAddress.value,
+      }));
     } finally {
       applyStatus(await command<Status>("status"));
     }
@@ -871,10 +936,7 @@ element("add-apps").addEventListener("click", () => {
   });
 });
 connect.addEventListener("click", () => {
-  if (
-    !locked() &&
-    (!form.reportValidity() || (appMode === "vpn" && !proxyForm.reportValidity()))
-  )
+  if (!locked() && (!form.reportValidity() || !proxyForm.reportValidity()))
     return;
   void action(async () => {
     clearTimeout(saveTimer);
@@ -884,11 +946,15 @@ connect.addEventListener("click", () => {
       state = {
         ...state,
         phase: "connecting",
-        message: "Starting Cloak, OpenVPN, and application routing…",
+        message:
+          appMode === "proxy"
+            ? "Starting Cloak, OpenVPN, and LAN proxy listeners…"
+            : "Starting Cloak, OpenVPN, and application routing…",
+        reconnect: null,
       };
       render();
     }
-    const connectMode: Mode = appMode === "proxy" ? "policy" : vpnScope;
+    const connectMode: Mode = appMode === "proxy" ? "proxy" : vpnScope;
     try {
       applyStatus(
         await command<Status>(
@@ -934,14 +1000,17 @@ async function initialize(): Promise<void> {
         proxyUser.value = saved.proxy.username;
         proxyPassword.value = saved.proxy.password;
         // Keep an unavailable saved address visible; never silently change the listener's LAN.
-        if (saved.proxy.address)
+        if (saved.proxy.address) {
           proxyAddress.add(
             new Option(
               `${saved.proxy.address} — unavailable`,
               saved.proxy.address,
             ),
           );
-        proxyAddress.value = saved.proxy.address;
+          proxyAddress.value = saved.proxy.address;
+        } else {
+          proxyAddress.value = "auto";
+        }
       }
     } catch (error) {
       showError(error);

@@ -10,6 +10,7 @@ use std::{
     os::windows::io::AsRawHandle,
     path::Path,
     process::{Child, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -113,6 +114,47 @@ impl Drop for Adapter {
     fn drop(&mut self) {
         // SAFETY: All tunnel children have stopped before closing the owned adapter and unloading Wintun.
         unsafe { (self.close)(self.handle) };
+    }
+}
+
+pub enum StartError {
+    Config(String),
+    Cancelled,
+    Retryable(String),
+}
+
+impl StartError {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Config(message) | Self::Retryable(message) => message.clone(),
+            Self::Cancelled => "Connection attempt was cancelled.".into(),
+        }
+    }
+}
+
+impl From<String> for StartError {
+    fn from(error: String) -> Self {
+        if error == profile::CANCELLED {
+            Self::Cancelled
+        } else {
+            Self::Retryable(error)
+        }
+    }
+}
+
+fn cancelled(stop: &AtomicBool) -> std::result::Result<(), StartError> {
+    if stop.load(Ordering::SeqCst) {
+        Err(StartError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn mode_after_policy_apply(current: &str) -> String {
+    if current == "proxy" {
+        current.into()
+    } else {
+        "policy".into()
     }
 }
 
@@ -288,6 +330,7 @@ pub struct Tunnel {
     _job: Job,
     _adapter: Adapter,
     _proxy_firewall: Option<proxy::Firewall>,
+    _mode_firewall: Option<proxy::Firewall>,
     directory: tempfile::TempDir,
     management_port: u16,
     management_password: String,
@@ -338,10 +381,25 @@ impl Tunnel {
         proxy_settings: &proxy::ProxySettings,
         policy: &routing::Policy,
         directory: &Path,
-    ) -> Result<Self> {
-        policy.validate(false)?;
+        stop: &AtomicBool,
+    ) -> std::result::Result<Self, StartError> {
+        policy.validate(false).map_err(StartError::Config)?;
+        if !matches!(mode, "system" | "apps" | "policy" | "proxy") {
+            return Err(StartError::Config("Unknown routing mode.".into()));
+        }
         if mode == "apps" && apps.is_empty() && !proxy_settings.enabled {
-            return Err("Choose at least one application or enable the LAN proxies.".into());
+            return Err(StartError::Config(
+                "Choose at least one application or enable the LAN proxies.".into(),
+            ));
+        }
+        if mode == "apps" {
+            for app in apps {
+                if !Path::new(app).is_file() {
+                    return Err(StartError::Config(format!(
+                        "Application no longer exists: {app}"
+                    )));
+                }
+            }
         }
         use windows_sys::Win32::{
             Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
@@ -367,34 +425,46 @@ impl Tunnel {
             }
         };
         if !elevated {
-            return Err("Run CloakLink as administrator to create Windows tunnel adapters. Inspection and profile retrieval do not require local elevation.".into());
+            return Err(StartError::Config("Run CloakLink as administrator to create Windows tunnel adapters. Inspection and profile retrieval do not require local elevation.".into()));
         }
-        let (physical, local_dns, local_routes) = network()?;
-        // LAN sharing belongs to VPN mode only; Proxy mode routes selected traffic without it.
-        let lan_proxy = if mode == "policy" {
-            None
-        } else {
-            proxy_settings.resolve()?
+        let lan_proxy = match mode {
+            "proxy" => Some(
+                proxy_settings
+                    .resolve_required()
+                    .map_err(StartError::Config)?,
+            ),
+            "policy" => None,
+            _ => proxy_settings.resolve().map_err(StartError::Config)?,
         };
-        let mut config = routing::configuration(
-            &profile.metadata.server_ip,
-            &physical,
-            &local_dns,
-            &local_routes,
-        );
-        for app in apps.iter().filter(|_| mode == "apps") {
-            if !Path::new(app).is_file() {
-                return Err(format!("Application no longer exists: {app}"));
-            }
-        }
-        let cloak = profile::tool("ck-client.exe")?;
-        let openvpn = profile::tool("openvpn.exe")?;
-        let sing_box = profile::tool("cloaklink-engine.exe")?;
-        let runtime = profile::secure_temp(directory)?;
-        let local_port = port()?;
-        let management_port = port()?;
+        let cloak = profile::tool("ck-client.exe").map_err(StartError::Config)?;
+        let openvpn = profile::tool("openvpn.exe").map_err(StartError::Config)?;
+        let sing_box = profile::tool("cloaklink-engine.exe").map_err(StartError::Config)?;
+        let wintun = profile::tool("wintun.dll").map_err(StartError::Config)?;
+        cancelled(stop)?;
+        let (physical, local_dns, local_routes) = network().map_err(StartError::Retryable)?;
+        cancelled(stop)?;
+        let capture = mode != "proxy";
+        let mut config = if capture {
+            routing::configuration(
+                &profile.metadata.server_ip,
+                &physical,
+                &local_dns,
+                &local_routes,
+            )
+        } else {
+            routing::proxy_mode_configuration(
+                lan_proxy
+                    .as_ref()
+                    .ok_or_else(|| StartError::Config("Proxy settings are required.".into()))?,
+                &physical,
+                &local_dns,
+            )
+        };
+        let runtime = profile::secure_temp(directory).map_err(StartError::Retryable)?;
+        let local_port = port().map_err(StartError::Retryable)?;
+        let management_port = port().map_err(StartError::Retryable)?;
         let management_password = uuid::Uuid::new_v4().to_string();
-        let telemetry_port = port()?;
+        let telemetry_port = port().map_err(StartError::Retryable)?;
         let telemetry_secret = uuid::Uuid::new_v4().to_string();
         config["experimental"] = json!({"clash_api":{
             "external_controller":format!("127.0.0.1:{telemetry_port}"),
@@ -405,28 +475,30 @@ impl Tunnel {
         let cloak_config = json!({"Transport":"direct","ProxyMethod":"openvpn","EncryptionMethod":"aes-gcm","UID":profile.uid,"PublicKey":profile.public_key,"ServerName":profile.metadata.sni,"BrowserSig":"chrome","NumConn":8,"StreamTimeout":300});
         fs::write(
             runtime.path().join("cloak.json"),
-            serde_json::to_vec(&cloak_config).map_err(|e| e.to_string())?,
+            serde_json::to_vec(&cloak_config).map_err(|e| StartError::Retryable(e.to_string()))?,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| StartError::Retryable(e.to_string()))?;
         fs::write(
             runtime.path().join("routing.json"),
-            serde_json::to_vec(&config).map_err(|e| e.to_string())?,
+            serde_json::to_vec(&config).map_err(|e| StartError::Retryable(e.to_string()))?,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| StartError::Retryable(e.to_string()))?;
         fs::write(runtime.path().join("management.txt"), &management_password)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| StartError::Retryable(e.to_string()))?;
         // A high-metric default route permits IP_UNICAST_IF-bound sockets without taking over the physical default.
         let ovpn = format!("client\ndev tun\nwindows-driver wintun\ndev-node \"{}\"\ndisable-dco\nproto tcp-client\nremote 127.0.0.1 {}\nnobind\nresolv-retry 10\nconnect-retry-max 2\nconnect-timeout 15\npersist-key\nremote-cert-tls server\ntls-version-min 1.2\nkey-direction 1\ncipher {}\ndata-ciphers {}\nauth {}\nroute-nopull\nroute 0.0.0.0 0.0.0.0 vpn_gateway 9999\nverb 3\nmanagement 127.0.0.1 {} management.txt\n<ca>\n{}\n</ca>\n<cert>\n{}\n</cert>\n<key>\n{}\n</key>\n<tls-auth>\n{}\n</tls-auth>\n", routing::VPN_ADAPTER,local_port,profile.cipher,profile.data_ciphers,profile.auth,management_port,profile.ca,profile.cert,profile.private_key,profile.tls_auth);
-        fs::write(runtime.path().join("client.ovpn"), ovpn).map_err(|e| e.to_string())?;
-        fs::copy(
-            profile::tool("wintun.dll")?,
-            runtime.path().join("wintun.dll"),
-        )
-        .map_err(|e| e.to_string())?;
+        fs::write(runtime.path().join("client.ovpn"), ovpn)
+            .map_err(|e| StartError::Retryable(e.to_string()))?;
+        fs::copy(&wintun, runtime.path().join("wintun.dll"))
+            .map_err(|e| StartError::Retryable(e.to_string()))?;
         // OpenVPN loads Wintun next to its executable. Copy the installed runtime and DLLs into the private session.
-        let source = openvpn.parent().ok_or("Invalid OpenVPN location")?;
-        for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
-            let path = entry.map_err(|e| e.to_string())?.path();
+        let source = openvpn
+            .parent()
+            .ok_or_else(|| StartError::Config("Invalid OpenVPN location".into()))?;
+        for entry in fs::read_dir(source).map_err(|e| StartError::Retryable(e.to_string()))? {
+            let path = entry
+                .map_err(|e| StartError::Retryable(e.to_string()))?
+                .path();
             if path.file_name().is_some_and(|n| n == "openvpn.exe")
                 || path
                     .extension()
@@ -434,32 +506,45 @@ impl Tunnel {
             {
                 fs::copy(
                     &path,
-                    runtime
-                        .path()
-                        .join(path.file_name().ok_or("Invalid runtime file")?),
+                    runtime.path().join(
+                        path.file_name()
+                            .ok_or_else(|| StartError::Config("Invalid runtime file".into()))?,
+                    ),
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| StartError::Retryable(e.to_string()))?;
             }
         }
-        output(
+        cancelled(stop)?;
+        match profile::output_cancel(
             command(&sing_box)
                 .current_dir(runtime.path())
                 .args(["check", "-c", "routing.json"]),
             &[],
             15,
-        )?;
+            stop,
+        ) {
+            Ok(_) => {}
+            Err(error) if error == profile::CANCELLED => return Err(StartError::Cancelled),
+            Err(error) => return Err(StartError::Config(error)),
+        }
+        cancelled(stop)?;
         let mut tunnel = Self {
             mode: mode.into(),
             apps: apps.to_vec(),
-            proxy: lan_proxy.as_ref().map(proxy::LanProxy::endpoints),
+            proxy: if mode == "proxy" {
+                lan_proxy.as_ref().map(proxy::LanProxy::endpoints)
+            } else {
+                None
+            },
             proxy_error: None,
             proxy_child: None,
-            proxy_api_port: port()?,
+            proxy_api_port: port().map_err(StartError::Retryable)?,
             proxy_api_secret: uuid::Uuid::new_v4().to_string(),
             children: vec![],
-            _job: Job::new()?,
-            _adapter: Adapter::create()?,
+            _job: Job::new().map_err(StartError::Retryable)?,
+            _adapter: Adapter::create().map_err(StartError::Retryable)?,
             _proxy_firewall: None,
+            _mode_firewall: None,
             directory: runtime,
             management_port,
             management_password,
@@ -467,7 +552,8 @@ impl Tunnel {
             connected_at: None,
             traffic: TrafficStats::default(),
             monitor: None,
-            policy: PolicyController::new(telemetry_port, telemetry_secret.clone())?,
+            policy: PolicyController::new(telemetry_port, telemetry_secret.clone())
+                .map_err(StartError::Retryable)?,
         };
         let mut cmd = command(cloak);
         cmd.args([
@@ -482,14 +568,19 @@ impl Tunnel {
             "-l",
             &local_port.to_string(),
         ]);
-        tunnel.spawn(&mut cmd, "cloak.log")?;
+        cancelled(stop)?;
+        tunnel
+            .spawn(&mut cmd, "cloak.log")
+            .map_err(StartError::Retryable)?;
+        cancelled(stop)?;
         let start = Instant::now();
         loop {
-            tunnel.check()?;
+            cancelled(stop)?;
+            tunnel.check().map_err(StartError::Retryable)?;
             if TcpStream::connect_timeout(
                 &format!("127.0.0.1:{local_port}")
                     .parse()
-                    .map_err(|_| "Invalid local port")?,
+                    .map_err(|_| StartError::Config("Invalid local port".into()))?,
                 Duration::from_millis(100),
             )
             .is_ok()
@@ -497,42 +588,80 @@ impl Tunnel {
                 break;
             }
             if start.elapsed() > Duration::from_secs(10) {
-                return Err("Cloak did not open its local listener.".into());
+                return Err(StartError::Retryable(
+                    "Cloak did not open its local listener.".into(),
+                ));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        tunnel.spawn(
-            command(tunnel.directory.path().join("openvpn.exe")).args(["--config", "client.ovpn"]),
-            "openvpn.log",
-        )?;
-        tunnel.wait_log("openvpn.log", "Initialization Sequence Completed", 60)?;
+        cancelled(stop)?;
+        tunnel
+            .spawn(
+                command(tunnel.directory.path().join("openvpn.exe"))
+                    .args(["--config", "client.ovpn"]),
+                "openvpn.log",
+            )
+            .map_err(StartError::Retryable)?;
+        cancelled(stop)?;
+        tunnel.wait_log("openvpn.log", "Initialization Sequence Completed", 60, stop)?;
+        cancelled(stop)?;
         // OpenVPN reports completion before Windows duplicate-address detection finishes.
-        output(
+        profile::output_cancel(
             command("powershell.exe").args([
                 "-NoProfile", "-NonInteractive", "-Command",
                 "$ErrorActionPreference='Stop'; $end=(Get-Date).AddSeconds(15); do { if(Get-NetIPAddress -InterfaceAlias 'CloakLink VPN' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {$_.AddressState -eq 'Preferred'}) {exit 0}; Start-Sleep -Milliseconds 200 } while((Get-Date) -lt $end); throw 'VPN adapter IPv4 address did not become ready'",
             ]),
             &[],
             20,
-        )?;
-        tunnel.spawn(
-            command(&sing_box).args(["run", "-c", "routing.json"]),
-            "routing.log",
-        )?;
-        tunnel.wait_log("routing.log", "sing-box started", 20)?;
+            stop,
+        )
+        .map_err(StartError::from)?;
+        cancelled(stop)?;
+        if !capture {
+            let proxy = lan_proxy
+                .as_ref()
+                .ok_or_else(|| StartError::Config("Proxy settings are required.".into()))?;
+            // Keep the scoped firewall rule only for this proxy-mode session.
+            tunnel._mode_firewall =
+                Some(proxy::Firewall::allow(proxy, &sing_box).map_err(StartError::Retryable)?);
+            cancelled(stop)?;
+        }
+        cancelled(stop)?;
+        tunnel
+            .spawn(
+                command(&sing_box).args(["run", "-c", "routing.json"]),
+                "routing.log",
+            )
+            .map_err(StartError::Retryable)?;
+        cancelled(stop)?;
+        tunnel.wait_log("routing.log", "sing-box started", 20, stop)?;
         let session = tunnel.policy.view.session.clone();
-        tunnel.policy.apply(&session, "0", policy.clone())?;
+        tunnel
+            .policy
+            .apply(&session, "0", policy.clone())
+            .map_err(StartError::Retryable)?;
+        cancelled(stop)?;
         tunnel.ready = true;
         tunnel.connected_at = Some(Instant::now());
-        tunnel.check()?;
-        tunnel.monitor = Some(telemetry::Monitor::start(
-            directory,
-            mode,
-            telemetry_port,
-            telemetry_secret,
-        )?);
-        if let Some(proxy) = &lan_proxy {
-            tunnel.start_proxy(proxy)?;
+        tunnel.check().map_err(StartError::Retryable)?;
+        let primary_origin = if mode == "proxy" { "lanProxy" } else { "pc" };
+        tunnel.monitor = Some(
+            telemetry::Monitor::start(
+                directory,
+                mode,
+                telemetry_port,
+                telemetry_secret,
+                primary_origin,
+            )
+            .map_err(StartError::Retryable)?,
+        );
+        cancelled(stop)?;
+        if capture && mode != "policy" {
+            if let Some(proxy) = &lan_proxy {
+                tunnel
+                    .start_proxy(proxy, Some(stop))
+                    .map_err(StartError::from)?;
+            }
         }
         let traffic = tunnel.traffic();
         if let Some(monitor) = &mut tunnel.monitor {
@@ -553,7 +682,7 @@ impl Tunnel {
     ) -> Result<ActivePolicy> {
         self.check()?;
         let applied = self.policy.apply(session, base_revision, policy)?;
-        self.mode = "policy".into();
+        self.mode = mode_after_policy_apply(&self.mode);
         Ok(applied)
     }
 
@@ -576,7 +705,7 @@ impl Tunnel {
         }
     }
 
-    fn start_proxy(&mut self, proxy: &proxy::LanProxy) -> Result<()> {
+    fn start_proxy(&mut self, proxy: &proxy::LanProxy, stop: Option<&AtomicBool>) -> Result<()> {
         let sing_box = profile::tool("sing-box.exe")?;
         let mut config = routing::proxy_configuration(proxy);
         config["experimental"] = json!({"clash_api":{
@@ -588,6 +717,9 @@ impl Tunnel {
             serde_json::to_vec(&config).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
+        if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(profile::CANCELLED.into());
+        }
         output(
             command(&sing_box).current_dir(self.directory.path()).args([
                 "check",
@@ -597,13 +729,25 @@ impl Tunnel {
             &[],
             15,
         )?;
+        if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(profile::CANCELLED.into());
+        }
         self._proxy_firewall = Some(proxy::Firewall::allow(proxy, &sing_box)?);
+        if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(profile::CANCELLED.into());
+        }
         self.proxy_child = Some(self.spawn_child(
             command(&sing_box).args(["run", "-c", "proxy.json"]),
             "proxy.log",
         )?);
+        if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(profile::CANCELLED.into());
+        }
         let start = Instant::now();
         loop {
+            if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(profile::CANCELLED.into());
+            }
             if let Some(exit) = self
                 .proxy_child
                 .as_mut()
@@ -636,6 +780,9 @@ impl Tunnel {
     }
 
     pub fn change_proxy_interface(&mut self, settings: &proxy::ProxySettings) -> Result<()> {
+        if self.mode == "proxy" {
+            return Err("Disconnect before changing proxy settings in Proxy mode.".into());
+        }
         if self.mode == "policy" {
             return Err("LAN proxies are available in VPN mode only.".into());
         }
@@ -647,7 +794,7 @@ impl Tunnel {
         }
         // Only the LAN process is replaced. The VPN, capture process and session counters stay intact.
         self.stop_proxy();
-        if let Err(error) = self.start_proxy(&proxy) {
+        if let Err(error) = self.start_proxy(&proxy, None) {
             self.stop_proxy();
             self.proxy_error = Some(format!(
                 "LAN sharing stopped: {error} VPN remains connected; choose an adapter and retry."
@@ -676,10 +823,17 @@ impl Tunnel {
         Ok(child)
     }
 
-    fn wait_log(&mut self, file: &str, marker: &str, timeout: u64) -> Result<()> {
+    fn wait_log(
+        &mut self,
+        file: &str,
+        marker: &str,
+        timeout: u64,
+        stop: &AtomicBool,
+    ) -> std::result::Result<(), StartError> {
         let start = Instant::now();
         loop {
-            self.check()?;
+            cancelled(stop)?;
+            self.check().map_err(StartError::Retryable)?;
             if fs::read_to_string(self.directory.path().join(file))
                 .unwrap_or_default()
                 .contains(marker)
@@ -687,10 +841,10 @@ impl Tunnel {
                 return Ok(());
             }
             if start.elapsed() > Duration::from_secs(timeout) {
-                return Err(format!(
+                return Err(StartError::Retryable(format!(
                     "Tunnel startup timed out at {file}. {}",
                     self.diagnostics()
-                ));
+                )));
             }
             std::thread::sleep(Duration::from_millis(250));
         }
@@ -804,6 +958,13 @@ impl Drop for Tunnel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_apply_keeps_proxy_mode_canonical() {
+        assert_eq!(mode_after_policy_apply("proxy"), "proxy");
+        assert_eq!(mode_after_policy_apply("system"), "policy");
+        assert_eq!(mode_after_policy_apply("policy"), "policy");
+    }
 
     #[test]
     fn session_stats_report_payload_directions_and_rates_over_elapsed_time() {

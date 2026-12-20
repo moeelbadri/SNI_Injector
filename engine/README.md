@@ -1,10 +1,17 @@
 # CloakLink engine spike
 
 Maintained Windows-only extension of the pinned sing-box 1.12.12 source. The
-Tauri backend now uses this engine for PC capture in all routing modes. The
-official `tools\sing-box.exe` remains separate and serves the optional LAN
-proxies. No server change is required. Live-policy UI controls are not yet
-implemented; see `CLOAKLINK.md` for the Tauri command contract.
+Tauri backend uses this engine for PC capture in VPN mode and for the
+capture-free LAN SOCKS5/HTTP listeners in Proxy mode. The official
+`tools\sing-box.exe` remains separate and serves the optional VPN-mode LAN
+proxies. No server change is required. Live-policy UI controls and the
+infinite reconnect supervisor are implemented in the app; see `CLOAKLINK.md`
+for the Tauri command contract.
+
+Proxy-mode inbounds (`lan-socks` / `lan-http`) never attribute remote LAN
+clients to local processes and always suppress the engine's own process. Only
+an unambiguous local loopback socket owner can supply process/EXE/PID match
+metadata; domain and IP rules still apply without an owner.
 
 ## Build and verify
 

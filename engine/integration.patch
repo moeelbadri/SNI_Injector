@@ -177,7 +177,7 @@ index 610d7ba..656d994 100644
  		if r.Format == "" {
  			switch r.Type {
 diff --git a/route/route.go b/route/route.go
-index 0213f35..c106fc2 100644
+index 0213f35..6af2960 100644
 --- a/route/route.go
 +++ b/route/route.go
 @@ -281,6 +281,7 @@ func (r *Router) matchRule(
@@ -188,6 +188,15 @@ index 0213f35..c106fc2 100644
  	if r.processSearcher != nil && metadata.ProcessInfo == nil {
  		var originDestination netip.AddrPort
  		if metadata.OriginDestination.IsValid() {
+@@ -291,6 +292,8 @@ func (r *Router) matchRule(
+ 		processInfo, fErr := process.FindProcessInfo(r.processSearcher, ctx, metadata.Network, metadata.Source.AddrPort(), originDestination)
+ 		if fErr != nil {
+ 			r.logger.InfoContext(ctx, "failed to search process: ", fErr)
++		} else if R.SuppressCloakLinkProcess(metadata.Inbound, metadata.Source.Addr, processInfo.ProcessID) {
++			r.logger.InfoContext(ctx, "suppressed process attribution for proxy inbound")
+ 		} else {
+ 			if processInfo.ProcessPath != "" {
+ 				if processInfo.User != "" {
 diff --git a/route/rule/rule_set.go b/route/rule/rule_set.go
 index 5e639a4..448af57 100644
 --- a/route/rule/rule_set.go
